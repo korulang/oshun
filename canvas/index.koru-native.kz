@@ -370,10 +370,14 @@ fn clipCov(f: *Frame, sx: f32, sy: f32) f32 {
             const husz: usize = @intCast(f.h);
             const mx = @min(wusz - 1, @max(@as(usize, 0), @as(usize, @intFromFloat(@floor(sx)))));
             const my = @min(husz - 1, @max(@as(usize, 0), @as(usize, @intFromFloat(@floor(sy)))));
-            const mv: f32 = if (m[my * @as(usize, @intCast(f.w)) + mx] != 0) 1.0 else 0.0;
-            cc = @min(cc, mv);
+            // Fractional mask coverage: 255 = fully inside, 0 = outside.
+            // Multiply nested coverages (intersection of independent AA
+            // coverage) instead of min-ing them; min was only equivalent
+            // for the old binary masks.
+            const mv: f32 = @as(f32, @floatFromInt(m[my * @as(usize, @intCast(f.w)) + mx])) / 255.0;
+            cc *= mv;
         } else {
-            cc = @min(cc, covOf(sdRoundBox(sx, sy, l[0], l[1], l[2], l[3], l[4])));
+            cc *= covOf(sdRoundBox(sx, sy, l[0], l[1], l[2], l[3], l[4]));
         }
         if (cc <= 0.0) return 0.0;
     }
@@ -697,6 +701,7 @@ fn drawTextRun(f: *Frame, x: f64, y: f64, size: f64, face: i64, r: f64, g: f64, 
         const gh: u32 = 3;
         var gy: u32 = 0;
         while (gy < gh) : (gy += 1) {
+            mtlBatchFlush(win.px, win.w, win.h);
             var gx: u32 = 0;
             while (gx < gw) : (gx += 1) {
                 const sx = @min(win.w - 1, (gx * win.w) / gw);
@@ -719,6 +724,10 @@ fn drawTextRun(f: *Frame, x: f64, y: f64, size: f64, face: i64, r: f64, g: f64, 
 ~pub tor window.close { win: *Window<!active> }
 
 ~proc window.close|zig {
+    // Flush any pending GPU batch before the surface dump. `frames` snaps
+    // flush per sample; a one-shot window that never snaps (knm_cl2) used
+    // to close with its whole frame still queued and dump white.
+    mtlBatchFlush(win.px, win.w, win.h);
     surfDrop(win);
     winFree(win);
 }
@@ -727,6 +736,12 @@ fn drawTextRun(f: *Frame, x: f64, y: f64, size: f64, face: i64, r: f64, g: f64, 
 
 ~proc window.clear.color|zig {
     win.clear = packColor(@floatCast(r), @floatCast(g), @floatCast(b));
+    // live frame: repaint backing now — frames clears with win.clear at
+    // iteration start, so a mid-frame clear.color must not wait a frame.
+    const c = win.clear;
+    var i: usize = 0;
+    const n = @as(usize, win.w) * @as(usize, win.h);
+    while (i < n) : (i += 1) win.px[i] = c;
 }
 
 // The window snap samples — the contract takes no win param (macOS
@@ -830,18 +845,21 @@ var live_win: ?*Window = null;
 ~pub tor draw.rect { f: *Frame<frame>, x: f64, y: f64, w: f64, h: f64, r: f64, g: f64, b: f64, a: f64 }
 
 ~proc draw.rect|zig {
+    mtlBatchFlush(f.px, f.w, f.h);
     fillShape(f, x, y, w, h, 0, colOf(r, g, b, a));
 }
 
 ~pub tor draw.roundrect { f: *Frame<frame>, x: f64, y: f64, w: f64, h: f64, radius: f64, r: f64, g: f64, b: f64, a: f64 }
 
 ~proc draw.roundrect|zig {
+    mtlBatchFlush(f.px, f.w, f.h);
     fillShape(f, x, y, w, h, radius, colOf(r, g, b, a));
 }
 
 ~pub tor draw.panel { f: *Frame<frame>, x: f64, y: f64, w: f64, h: f64, radius: f64, r: f64, g: f64, b: f64, a: f64, bw: f64, br: f64, bg: f64, bb: f64, ba: f64 }
 
 ~proc draw.panel|zig {
+    mtlBatchFlush(f.px, f.w, f.h);
     fillShape(f, x, y, w, h, radius, colOf(r, g, b, a));
     const bc = colOf(br, bg, bb, ba);
     if (bc.a == 0 or bw <= 0) return;
@@ -890,6 +908,7 @@ var live_win: ?*Window = null;
 ~pub tor draw.clip.push { f: *Frame<frame>, x: f64, y: f64, w: f64, h: f64 }
 
 ~proc draw.clip.push|zig {
+    mtlBatchFlush(f.px, f.w, f.h);
     if (clipDepth(f) >= f.clip.len) return;
     var x0: f32 = @floatCast(x);
     var y0: f32 = @floatCast(y);
@@ -930,6 +949,7 @@ var live_win: ?*Window = null;
 ~pub tor draw.clip.pop { f: *Frame<frame> }
 
 ~proc draw.clip.pop|zig {
+    mtlBatchFlush(f.px, f.w, f.h);
     if (f.clip_depth == 0) return;
     const d = clipDepth(f) - 1;
     if (f.clip_aux[d] >= 0) {
@@ -944,6 +964,7 @@ var live_win: ?*Window = null;
 ~pub tor draw.text { f: *Frame<frame>, x: f64, y: f64, size: f64, r: f64, g: f64, b: f64, a: f64, text: string<*> }
 
 ~proc draw.text|zig {
+    mtlBatchFlush(f.px, f.w, f.h);
     drawTextRun(f, x, y, size, 0, r, g, b, a, text);
 }
 
@@ -1088,6 +1109,7 @@ fn fillTri(f: *Frame, ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64, col:
 ~pub tor draw.mesh { f: *Frame<frame>, h: i64, r: f64, g: f64, b: f64, a: f64 }
 
 ~proc draw.mesh|zig {
+    mtlBatchFlush(f.px, f.w, f.h);
     if (h < 1 or h > @as(i64, @intCast(meshes.items.len))) return;
     const m = &meshes.items[@intCast(h - 1)];
     const col = colOf(r, g, b, a);
@@ -1270,18 +1292,21 @@ fn fillContours(f: *Frame, pts: []const f64, counts: []const usize, col: Col, ev
     while (py < iy1) : (py += 1) {
         var px = ix0;
         while (px < ix1) : (px += 1) {
+            // 4x4 supersampling: thin glyph strokes need more than the
+            // old 2x2 grid; the 2x2 grid left 1px backdrop notches inside
+            // glyph edges (kn_hw's ink-coverage failure).
             var hits: u32 = 0;
             var syi: u32 = 0;
-            while (syi < 2) : (syi += 1) {
+            while (syi < 4) : (syi += 1) {
                 var sxi: u32 = 0;
-                while (sxi < 2) : (sxi += 1) {
-                    const sx = @as(f64, @floatCast(px)) + 0.25 + @as(f64, @floatFromInt(sxi)) * 0.5;
-                    const sy = @as(f64, @floatCast(py)) + 0.25 + @as(f64, @floatFromInt(syi)) * 0.5;
+                while (sxi < 4) : (sxi += 1) {
+                    const sx = @as(f64, @floatCast(px)) + (@as(f64, @floatFromInt(sxi)) + 0.5) / 4.0;
+                    const sy = @as(f64, @floatCast(py)) + (@as(f64, @floatFromInt(syi)) + 0.5) / 4.0;
                     if (pointInContours(pts, counts, sx, sy, evenodd)) hits += 1;
                 }
             }
             if (hits == 0) continue;
-            const a = (@as(f32, @floatFromInt(hits)) / 4.0) * sa;
+            const a = (@as(f32, @floatFromInt(hits)) / 16.0) * sa;
             const ai: u32 = @intFromFloat(@round(a * 255.0));
             if (ai == 0) continue;
             // pxBlend applies clipCov — fillContours must not bypass clips.
@@ -1419,18 +1444,94 @@ fn clipMaskFree(idx: i32) void {
     // pop path clears its own slot first. (named limitation)
 }
 
-// Rasterize path into mask (binary, no AA v0) — writes 255 inside.
+// ---- clip-mask trace (KORU_TRACE_CLIP) ---------------------------------
+// One JSONL line per path-clip push: mask dimensions, inside/edge pixel
+// counts, intermediate-coverage count, bbox, and a geometry hash. This is
+// the raster-seam instrument: a binary mask reports mid=0; an AA mask
+// reports mid>0. The line is emitted on stderr as `KORUTRACE {...}` so a
+// probe runner can capture it without file I/O (freestanding-safe).
+var g_clip_trace: ?bool = null;
+fn clipTraceOn() bool {
+    if (g_clip_trace) |t| return t;
+    const t = std.posix.getenv("KORU_TRACE_CLIP") != null;
+    g_clip_trace = t;
+    return t;
+}
+
+fn pathHash(pd: *const PathData) u64 {
+    var h: u64 = 1469598103934665603;
+    const prime: u64 = 1099511628211;
+    for (pd.segs.items) |s| {
+        h = (h ^ @as(u64, s.verb)) *% prime;
+        h = (h ^ @as(u64, s.n)) *% prime;
+        const npt: usize = @as(usize, s.n) * 2;
+        for (s.pts[0..npt]) |v| {
+            const bits: u64 = @bitCast(v);
+            h = (h ^ bits) *% prime;
+        }
+    }
+    return h;
+}
+
+fn traceClipMask(f: *Frame, idx: i32, pd: *const PathData, evenodd: bool, mask: []const u8) void {
+    if (!clipTraceOn()) return;
+    const w = @as(usize, @intCast(f.w));
+    const h = @as(usize, @intCast(f.h));
+    var inside: usize = 0;
+    var edge: usize = 0;
+    var mid: usize = 0;
+    var x0: usize = w;
+    var y0: usize = h;
+    var x1: usize = 0;
+    var y1: usize = 0;
+    var y: usize = 0;
+    while (y < h) : (y += 1) {
+        var x: usize = 0;
+        while (x < w) : (x += 1) {
+            const v = mask[y * w + x];
+            if (v == 0) continue;
+            inside += 1;
+            if (v != 255) mid += 1;
+            if (x < x0) x0 = x;
+            if (y < y0) y0 = y;
+            if (x > x1) x1 = x;
+            if (y > y1) y1 = y;
+            const is_edge = x == 0 or y == 0 or x + 1 == w or y + 1 == h or
+                mask[y * w + (x - 1)] == 0 or mask[y * w + (x + 1)] == 0 or
+                mask[(y - 1) * w + x] == 0 or mask[(y + 1) * w + x] == 0;
+            if (is_edge) edge += 1;
+        }
+    }
+    std.debug.print("KORUTRACE {{\"kind\":\"clip.push.path\",\"idx\":{d},\"w\":{d},\"h\":{d},\"eo\":{d},\"inside\":{d},\"edge\":{d},\"mid\":{d},\"bbox\":[{d},{d},{d},{d}],\"hash\":\"0x{x}\"}}\n", .{ idx, w, h, @intFromBool(evenodd), inside, edge, mid, x0, y0, x1, y1, pathHash(pd) });
+}
+
+// Rasterize path into a fractional-coverage mask: 4x4 supersamples per
+// pixel, 0..255. The clip composite samples this fractionally, so the
+// clipped edge carries the same kind of AA ramp as the reference
+// rasterizers instead of a binary staircase.
 fn rasterizeClipMask(f: *Frame, pd: *const PathData, evenodd: bool, mask: []u8) void {
     flattenPath(pd, ctmOf(f), &g_flat_pts, &g_flat_counts);
     const w = @as(usize, @intCast(f.w));
+    const ss: usize = 4;
+    const ss_f: f64 = 4.0;
+    const ss_n: u32 = 16;
     var py: usize = 0;
     while (py < @as(usize, @intCast(f.h))) : (py += 1) {
         var px: usize = 0;
         while (px < w) : (px += 1) {
-            const sx = @as(f64, @floatFromInt(px)) + 0.5;
-            const sy = @as(f64, @floatFromInt(py)) + 0.5;
-            if (pointInContours(g_flat_pts.items, g_flat_counts.items, sx, sy, evenodd)) {
-                mask[py * w + px] = 255;
+            var hits: u32 = 0;
+            var oy: usize = 0;
+            while (oy < ss) : (oy += 1) {
+                const sy = @as(f64, @floatFromInt(py)) + (@as(f64, @floatFromInt(oy)) + 0.5) / ss_f;
+                var ox: usize = 0;
+                while (ox < ss) : (ox += 1) {
+                    const sx = @as(f64, @floatFromInt(px)) + (@as(f64, @floatFromInt(ox)) + 0.5) / ss_f;
+                    if (pointInContours(g_flat_pts.items, g_flat_counts.items, sx, sy, evenodd)) hits += 1;
+                }
+            }
+            if (hits > 0) {
+                const cov = 255.0 * @as(f64, @floatFromInt(hits)) / @as(f64, @floatFromInt(ss_n));
+                mask[py * w + px] = @intFromFloat(@round(cov));
             }
         }
     }
@@ -1514,13 +1615,32 @@ fn rasterizeClipMask(f: *Frame, pd: *const PathData, evenodd: bool, mask: []u8) 
 
 ~pub tor draw.path { f: *Frame<frame>, p: i64, fr: f64, fg: f64, fb: f64, fa: f64, sr: f64, sg: f64, sb: f64, sa: f64, sw: f64, join: i64, cap: i64, evenodd: i64 }
 
+var g_metal_paths = false;
+// Batch optimisation is disabled while the frame-close path is being
+// debugged; the per-call path renders content correctly and is what the
+// text gates use. Re-enable once the batch command buffer is clean.
+var g_metal_batch = false;
+
+~pub tor metal.paths { on: i64 }
+~proc metal.paths|zig {
+    g_metal_paths = on != 0;
+}
+
 ~proc draw.path|zig {
     const pd = pathAt(p) orelse return;
     const eo: bool = evenodd != 0;
     const fill = colOf(fr, fg, fb, fa);
     const strk = colOf(sr, sg, sb, sa);
-    if (fill.a != 0) rasterizePathContours(f, pd, fill, eo);
-    if (strk.a != 0) strokeContours(f, pd, sw, eo, strk);
+    if (g_metal_paths) {
+        if (fill.a != 0) {
+            flattenPath(pd, ctmOf(f), &g_flat_pts, &g_flat_counts);
+            if (eo) metalDrawTrisEO(f, fill) else metalDrawTris(f, g_flat_pts.items, fill, eo);
+        }
+        if (strk.a != 0) metalStrokeTris(f, pd, sw, strk);
+    } else {
+        if (fill.a != 0) rasterizePathContours(f, pd, fill, eo);
+        if (strk.a != 0) strokeContours(f, pd, sw, eo, strk);
+    }
     _ = join;
     _ = cap;
 }
@@ -1528,12 +1648,14 @@ fn rasterizeClipMask(f: *Frame, pd: *const PathData, evenodd: bool, mask: []u8) 
 ~pub tor draw.clip.push.path { f: *Frame<frame>, p: i64, evenodd: i64 }
 
 ~proc draw.clip.push.path|zig {
+    mtlBatchFlush(f.px, f.w, f.h);
     const pd = pathAt(p) orelse return;
     if (f.clip_depth >= 16) return;
     const idx = clipMaskAlloc(f);
     if (idx < 0) return;
     const mask = clip_masks.items[@intCast(idx)];
     rasterizeClipMask(f, pd, evenodd != 0, mask);
+    traceClipMask(f, idx, pd, evenodd != 0, mask);
     const d = clipDepth(f);
     f.clip[d] = .{ -1e9, -1e9, 1e9, 1e9, 0 }; // full-frame rect; mask carries shape
     f.clip_aux[d] = idx;
@@ -1546,28 +1668,1048 @@ fn rasterizeClipMask(f: *Frame, pd: *const PathData, evenodd: bool, mask: []u8) 
 // fails LOUD through the err arm. width/height/draw.image are unreachable
 // behind that err; declared so the contract surface stays whole.
 
-~pub tor image.decode.data { data: string } | img i64 | err string
+// ---- Metal arm (darwin host): GPU raster into the same u32 backing ------
+// MTLDevice + render pipeline rendering triangle soup; readback blits into
+// the koruos surface pixels so snap/oracle see identical output. The
+// freestanding kernel target has no Metal — this arm exists for the darwin
+// host build where the framework links (build already passes -framework
+// Metal). Software scanline stays the kernel path; Metal is the darwin
+// backend per commission.
 
+const mtlinst = @cImport({
+    @cInclude("objc/runtime.h");
+    @cInclude("objc/message.h");
+});
+const MTLId = ?*anyopaque;
+const MTLSel = mtlinst.SEL;
+extern fn MTLCreateSystemDefaultDevice() callconv(.c) MTLId;
+extern fn objc_autoreleasePoolPush() callconv(.c) *anyopaque;
+extern fn objc_autoreleasePoolPop(*anyopaque) callconv(.c) void;
+
+fn mtlSel(comptime name: [:0]const u8) MTLSel {
+    return mtlinst.sel_registerName(name.ptr);
+}
+fn mtlCls(comptime name: [:0]const u8) MTLId {
+    return mtlinst.objc_getClass(name.ptr);
+}
+fn mtlSend(comptime R: type, recv: MTLId, selector: MTLSel) R {
+    return @as(*const fn (MTLId, MTLSel) callconv(.c) R, @ptrCast(&mtlinst.objc_msgSend))(recv, selector);
+}
+fn mtlSend1(comptime R: type, comptime A1: type, recv: MTLId, selector: MTLSel, a1: A1) R {
+    return @as(*const fn (MTLId, MTLSel, A1) callconv(.c) R, @ptrCast(&mtlinst.objc_msgSend))(recv, selector, a1);
+}
+fn mtlSend2(comptime R: type, comptime A1: type, comptime A2: type, recv: MTLId, selector: MTLSel, a1: A1, a2: A2) R {
+    return @as(*const fn (MTLId, MTLSel, A1, A2) callconv(.c) R, @ptrCast(&mtlinst.objc_msgSend))(recv, selector, a1, a2);
+}
+fn mtlSend3(comptime R: type, comptime A1: type, comptime A2: type, comptime A3: type, recv: MTLId, selector: MTLSel, a1: A1, a2: A2, a3: A3) R {
+    return @as(*const fn (MTLId, MTLSel, A1, A2, A3) callconv(.c) R, @ptrCast(&mtlinst.objc_msgSend))(recv, selector, a1, a2, a3);
+}
+fn mtlSend4(comptime R: type, comptime A1: type, comptime A2: type, comptime A3: type, comptime A4: type, recv: MTLId, selector: MTLSel, a1: A1, a2: A2, a3: A3, a4: A4) R {
+    return @as(*const fn (MTLId, MTLSel, A1, A2, A3, A4) callconv(.c) R, @ptrCast(&mtlinst.objc_msgSend))(recv, selector, a1, a2, a3, a4);
+}
+fn mtlSend5(comptime R: type, comptime A1: type, comptime A2: type, comptime A3: type, comptime A4: type, comptime A5: type, recv: MTLId, selector: MTLSel, a1: A1, a2: A2, a3: A3, a4: A4, a5: A5) R {
+    return @as(*const fn (MTLId, MTLSel, A1, A2, A3, A4, A5) callconv(.c) R, @ptrCast(&mtlinst.objc_msgSend))(recv, selector, a1, a2, a3, a4, a5);
+}
+fn mtlSend6(comptime R: type, comptime A1: type, comptime A2: type, comptime A3: type, comptime A4: type, comptime A5: type, comptime A6: type, recv: MTLId, selector: MTLSel, a1: A1, a2: A2, a3: A3, a4: A4, a5: A5, a6: A6) R {
+    return @as(*const fn (MTLId, MTLSel, A1, A2, A3, A4, A5, A6) callconv(.c) R, @ptrCast(&mtlinst.objc_msgSend))(recv, selector, a1, a2, a3, a4, a5, a6);
+}
+fn mtlSend8(comptime R: type, comptime A1: type, comptime A2: type, comptime A3: type, comptime A4: type, comptime A5: type, comptime A6: type, comptime A7: type, comptime A8: type, recv: MTLId, selector: MTLSel, a1: A1, a2: A2, a3: A3, a4: A4, a5: A5, a6: A6, a7: A7, a8: A8) R {
+    return @as(*const fn (MTLId, MTLSel, A1, A2, A3, A4, A5, A6, A7, A8) callconv(.c) R, @ptrCast(&mtlinst.objc_msgSend))(recv, selector, a1, a2, a3, a4, a5, a6, a7, a8);
+}
+
+var mtl_dev: MTLId = null;
+var mtl_queue: MTLId = null;
+var mtl_lib: MTLId = null;
+var mtl_pipe: MTLId = null;
+var mtl_ready = false;
+
+const MTL_SHADER =
+    \\#include <metal_stdlib>
+    \\using namespace metal;
+    \\struct Vtx { float2 pos; float4 col; };
+    \\struct VOut { float4 pos [[position]]; float4 col; };
+    \\vertex VOut mtlVert(uint vid [[vertex_id]], constant Vtx* verts [[buffer(0)]]) {
+    \\    Vtx v = verts[vid];
+    \\    VOut o; o.pos = float4(v.pos, 0.0, 1.0); o.col = v.col; return o;
+    \\}
+    \\fragment float4 mtlFrag(VOut in [[stage_in]]) {
+    \\    return in.col;
+    \\}
+;
+
+fn mtlEnsure() bool {
+    if (mtl_ready) return true;
+    const pool = objc_autoreleasePoolPush();
+    defer objc_autoreleasePoolPop(pool);
+    mtl_dev = MTLCreateSystemDefaultDevice();
+    if (mtl_dev == null) { std.debug.print("mtl: no device\n", .{}); return false; }
+    std.debug.print("mtl: device ok\n", .{});
+    mtl_queue = mtlSend(MTLId, mtl_dev, mtlSel("newCommandQueue"));
+    const srcCF = cfStr(MTL_SHADER);
+    var err: MTLId = null;
+    mtl_lib = mtlSend3(MTLId, MTLId, MTLId, *MTLId, mtl_dev, mtlSel("newLibraryWithSource:options:error:"), srcCF, null, &err);
+    if (mtl_lib == null) { std.debug.print("mtl: lib failed err={*}\n", .{err}); return false; }
+    std.debug.print("mtl: lib ok\n", .{});
+    const fnV = mtlSend1(MTLId, MTLId, mtl_lib, mtlSel("newFunctionWithName:"), cfStr("mtlVert"));
+    const fnF = mtlSend1(MTLId, MTLId, mtl_lib, mtlSel("newFunctionWithName:"), cfStr("mtlFrag"));
+    if (fnV == null or fnF == null) { std.debug.print("mtl: fn null v={*} f={*}\n", .{ fnV, fnF }); return false; }
+    std.debug.print("mtl: fns ok\n", .{});
+    const pdesc = mtlSend(MTLId, mtlCls("MTLRenderPipelineDescriptor"), mtlSel("new"));
+    mtlSend1(void, MTLId, pdesc, mtlSel("setVertexFunction:"), fnV);
+    mtlSend1(void, MTLId, pdesc, mtlSel("setFragmentFunction:"), fnF);
+    const atts = mtlSend(MTLId, pdesc, mtlSel("colorAttachments"));
+    const att0 = mtlSend1(MTLId, u64, atts, mtlSel("objectAtIndexedSubscript:"), 0);
+    mtlSend1(void, u64, att0, mtlSel("setPixelFormat:"), @as(u64, 80)); // BGRA8Unorm
+    // vertex descriptor: attr0 float2 pos @0, attr1 float4 col @8, stride 24
+    const vdesc = mtlSend(MTLId, mtlCls("MTLVertexDescriptor"), mtlSel("new"));
+    const vattrs = mtlSend(MTLId, vdesc, mtlSel("attributes"));
+    const a0 = mtlSend1(MTLId, u64, vattrs, mtlSel("objectAtIndexedSubscript:"), @as(u64, 0));
+    mtlSend1(void, u64, a0, mtlSel("setFormat:"), @as(u64, 14)); // Float2
+    mtlSend1(void, u64, a0, mtlSel("setOffset:"), @as(u64, 0));
+    mtlSend1(void, u64, a0, mtlSel("setBufferIndex:"), @as(u64, 0));
+    const a1 = mtlSend1(MTLId, u64, vattrs, mtlSel("objectAtIndexedSubscript:"), @as(u64, 1));
+    mtlSend1(void, u64, a1, mtlSel("setFormat:"), @as(u64, 16)); // Float4
+    mtlSend1(void, u64, a1, mtlSel("setOffset:"), @as(u64, 8));
+    mtlSend1(void, u64, a1, mtlSel("setBufferIndex:"), @as(u64, 0));
+    const vlays = mtlSend(MTLId, vdesc, mtlSel("layouts"));
+    const l0 = mtlSend1(MTLId, u64, vlays, mtlSel("objectAtIndexedSubscript:"), @as(u64, 0));
+    mtlSend1(void, u64, l0, mtlSel("setStride:"), @as(u64, 24));
+    mtlSend1(void, u64, l0, mtlSel("setStepFunction:"), @as(u64, 1)); // PerVertex
+    mtlSend1(void, u64, l0, mtlSel("setStepRate:"), @as(u64, 1));
+    mtlSend1(void, MTLId, pdesc, mtlSel("setVertexDescriptor:"), vdesc);
+    mtl_pipe = mtlSend2(MTLId, MTLId, *MTLId, mtl_dev, mtlSel("newRenderPipelineStateWithDescriptor:error:"), pdesc, &err);
+    mtl_ready = mtl_pipe != null;
+    if (!mtl_ready) { std.debug.print("mtl: pipe failed err={*}\n", .{err}); } else { std.debug.print("mtl: pipe ok\n", .{}); }
+    return mtl_ready;
+}
+
+extern fn CFStringCreateWithCString(alloc: ?*anyopaque, cstr: [*:0]const u8, encoding: u32) callconv(.c) MTLId;
+extern fn CFRelease(cf: MTLId) callconv(.c) void;
+
+fn cfStr(comptime s: [:0]const u8) MTLId {
+    return CFStringCreateWithCString(null, s.ptr, 0x08000100);
+}
+
+// M1 proof: clear texture to (r,g,b), draw one NDC triangle, blit-readback
+// into the Frame's u32 backing. Proves device+pipeline+readback on
+// --build=koru-native without touching the software raster path.
+~pub tor metal.tri { f: *Frame<frame>, r: f64, g: f64, b: f64 }
+
+~proc metal.tri|zig {
+    if (!mtlEnsure()) @panic("canvas: metal device unavailable");
+    const pool = objc_autoreleasePoolPush();
+    defer objc_autoreleasePoolPop(pool);
+    const w: u64 = f.w;
+    const h: u64 = f.h;
+    // offscreen BGRA8 texture (80), shared storage for CPU readback
+    const tdesc = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 80, w, h, false);
+    const tex = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newTextureWithDescriptor:"), tdesc);
+    if (tex == null) @panic("canvas: metal texture failed");
+    const rpd = mtlSend(MTLId, mtlCls("MTLRenderPassDescriptor"), mtlSel("renderPassDescriptor"));
+    const ratts = mtlSend(MTLId, rpd, mtlSel("colorAttachments"));
+    const ratt0 = mtlSend1(MTLId, u64, ratts, mtlSel("objectAtIndexedSubscript:"), 0);
+    mtlSend1(void, MTLId, ratt0, mtlSel("setTexture:"), tex);
+    // clear color struct {double r,g,b,a}
+    const CC = extern struct { red: f64, green: f64, blue: f64, alpha: f64 };
+    const cc = CC{ .red = r, .green = g, .blue = b, .alpha = 1.0 };
+    mtlSend1(void, CC, ratt0, mtlSel("setClearColor:"), cc);
+    // actually setClearColor takes MTLClearColor by value; loadAction clear
+    const la: u64 = 2; // MTLLoadActionClear
+    mtlSend1(void, u64, ratt0, mtlSel("setLoadAction:"), la);
+    const cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer"));
+    const enc = mtlSend1(MTLId, MTLId, cb, mtlSel("renderCommandEncoderWithDescriptor:"), rpd);
+    mtlSend1(void, MTLId, enc, mtlSel("setRenderPipelineState:"), mtl_pipe);
+    const V = extern struct { x: f32, y: f32, p0: f32, p1: f32, r: f32, g: f32, b: f32, a: f32 }; // float4 col 16B-aligned -> offset 16
+    var verts = [_]V{
+        .{ .x = -1, .y = -1, .p0 = 0, .p1 = 0, .r = 1, .g = 0, .b = 0, .a = 1 },
+        .{ .x = 3, .y = -1, .p0 = 0, .p1 = 0, .r = 1, .g = 0, .b = 0, .a = 1 },
+        .{ .x = -1, .y = 3, .p0 = 0, .p1 = 0, .r = 1, .g = 0, .b = 0, .a = 1 },
+    };
+    const vbuf = mtlSend3(MTLId, [*]const u8, u64, u64, mtl_dev, mtlSel("newBufferWithBytes:length:options:"), @ptrCast(&verts), @sizeOf(V) * 3, @as(u64, 0));
+    mtlSend3(void, MTLId, u64, u64, enc, mtlSel("setVertexBuffer:offset:atIndex:"), vbuf, @as(u64, 0), @as(u64, 0));
+
+    mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, 3));
+    mtlSend(void, enc, mtlSel("endEncoding"));
+    mtlSend(void, cb, mtlSel("commit"));
+    mtlSend(void, cb, mtlSel("waitUntilCompleted"));
+    // readback: texture is shared-storage -> getBytes straight to CPU
+    const npix = @as(usize, w) * @as(usize, h);
+    const buf = std.heap.page_allocator.alloc(u8, npix * 4) catch @panic("canvas: OOM mtl readback");
+    defer std.heap.page_allocator.free(buf);
+    const breg = Region{ .origin = .{ .x = 0, .y = 0, .z = 0 }, .size = .{ .width = w, .height = h, .depth = 1 } };
+    mtlSend4(void, [*]u8, u64, Region, u64, tex, mtlSel("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), buf.ptr, w * 4, breg, @as(u64, 0));
+    // readback: BGRA bytes -> 0x00RRGGBB px
+    const bp: [*]u8 = buf.ptr;
+    var i: usize = 0;
+    while (i < @as(usize, w) * @as(usize, h)) : (i += 1) {
+        const bb = bp[i * 4]; const gg = bp[i * 4 + 1]; const rr = bp[i * 4 + 2];
+        f.px[i] = (@as(u32, rr) << 16) | (@as(u32, gg) << 8) | @as(u32, bb);
+    }
+}
+
+const Region = extern struct {
+    origin: extern struct { x: u64, y: u64, z: u64 },
+    size: extern struct { width: u64, height: u64, depth: u64 },
+};
+
+// ---- Metal path raster: flatten->earclip->tri soup->GPU->readback --------
+// v1: self-contained per call (own texture, readback, CPU clip composite).
+// Frame-persistent encoder + stencil clips + strokes = next milestone.
+
+// Ear-clipping triangulation of one closed contour (flat xy pairs).
+// Returns indices into pts (triples). Simple O(n^2) — fixture paths are
+// small; named perf delta vs GPU tessellation.
+fn earClip(pts: []const f64, n: usize, vbase: u32, tris: *std.ArrayList(u32)) void {
+    if (n < 3) return;
+    const A = std.heap.page_allocator;
+    // signed area -> ear orientation (CCW positive). Concave support needs
+    // ears of EITHER winding; hw's paths expose the CCW-only bug.
+    var area: f64 = 0;
+    var ai: usize = 0;
+    while (ai < n) : (ai += 1) {
+        const bi = (ai + 1) % n;
+        area += pts[ai * 2] * pts[bi * 2 + 1] - pts[bi * 2] * pts[ai * 2 + 1];
+    }
+    const orient: f64 = if (area >= 0) 1.0 else -1.0;
+    var idx = std.ArrayList(u32).empty;
+    defer idx.deinit(A);
+    var i: u32 = 0;
+    while (i < n) : (i += 1) idx.append(A, i) catch {};
+    var guard: usize = 0;
+    const maxit = n * n * 4 + 16;
+    while (idx.items.len > 3 and guard < maxit) : (guard += 1) {
+        var clipped = false;
+        const m = idx.items.len;
+        var k: usize = 0;
+        while (k < m) : (k += 1) {
+            const ia = idx.items[(k + m - 1) % m];
+            const ib = idx.items[k];
+            const ic = idx.items[(k + 1) % m];
+            const ax = pts[ia * 2]; const ay = pts[ia * 2 + 1];
+            const bx = pts[ib * 2]; const by = pts[ib * 2 + 1];
+            const cx = pts[ic * 2]; const cy = pts[ic * 2 + 1];
+            const cross = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+            if (cross * orient <= 1e-12) continue; // reflex/degenerate for this winding
+            var contains = false;
+            var j: usize = 0;
+            while (j < m) : (j += 1) {
+                const ii = idx.items[j];
+                if (ii == ia or ii == ib or ii == ic) continue;
+                const px = pts[ii * 2]; const py = pts[ii * 2 + 1];
+                // point-in-triangle
+                const d1 = (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+                const d2 = (cx - bx) * (py - by) - (cy - by) * (px - bx);
+                const d3 = (ax - cx) * (py - cy) - (ay - cy) * (px - cx);
+                const has_neg = (d1 < 0) or (d2 < 0) or (d3 < 0);
+                const has_pos = (d1 > 0) or (d2 > 0) or (d3 > 0);
+                if (!(has_neg and has_pos)) { contains = true; break; }
+            }
+            if (contains) continue;
+            tris.append(A, vbase + ia) catch {};
+            tris.append(A, vbase + ib) catch {};
+            tris.append(A, vbase + ic) catch {};
+            _ = idx.orderedRemove(k);
+            clipped = true;
+            break;
+        }
+        if (!clipped) {
+            // fallback: fan from vertex 0 (convex remainder or degenerate)
+            var k2: usize = 1;
+            while (k2 + 1 < idx.items.len) : (k2 += 1) {
+                tris.append(A, vbase + idx.items[0]) catch {};
+                tris.append(A, vbase + idx.items[k2]) catch {};
+                tris.append(A, vbase + idx.items[k2 + 1]) catch {};
+            }
+            break;
+        }
+    }
+}
+
+const MVtx = extern struct { x: f32, y: f32, p0: f32, p1: f32, r: f32, g: f32, b: f32, a: f32 }; // 32B, col@16
+
+// Draw triangle soup (surface-pixel coords) with solid col into f via a
+// private MTLTexture, then CPU-composite honoring clipCov.
+fn metalDrawTris(f: *Frame, pts: []const f64, col: Col, evenodd: bool) void {
+    _ = pts; _ = evenodd;
+    if (!mtlEnsure()) @panic("canvas: metal device unavailable");
+    // triangulate all contours into index triples over pts
+    var tris = std.ArrayList(u32).empty;
+    defer tris.deinit(std.heap.page_allocator);
+    var base: usize = 0;
+    for (g_flat_counts.items) |nc| {
+        if (nc >= 3) earClip(g_flat_pts.items[base * 2 .. base * 2 + nc * 2], nc, @intCast(base), &tris);
+        base += nc;
+    }
+    if (tris.items.len == 0) return;
+    const pool = objc_autoreleasePoolPush();
+    defer objc_autoreleasePoolPop(pool);
+    const ow: u64 = f.w;
+    const oh: u64 = f.h;
+    const w: u64 = ow * 4;
+    const h: u64 = oh * 4;
+    // build vertex buffer: NDC pos + col, y-flip
+    const ntri = tris.items.len / 3;
+    const nv = ntri * 3;
+    const vbuf = std.heap.page_allocator.alloc(MVtx, nv) catch @panic("canvas: OOM mtl verts");
+    defer std.heap.page_allocator.free(vbuf);
+    const sa = (@as(f32, @floatFromInt(col.a)) / 255.0);
+    var vi: usize = 0;
+    var ti: usize = 0;
+    while (ti < tris.items.len) : (ti += 3) {
+        var k: usize = 0;
+        while (k < 3) : (k += 1) {
+            const pi = tris.items[ti + k];
+            const px = g_flat_pts.items[@as(usize, @intCast(pi)) * 2];
+            const py = g_flat_pts.items[@as(usize, @intCast(pi)) * 2 + 1];
+            vbuf[vi] = .{
+                .x = @floatCast(px / @as(f64, @floatFromInt(f.w)) * 2.0 - 1.0),
+                .y = @floatCast(1.0 - py / @as(f64, @floatFromInt(f.h)) * 2.0),
+                .p0 = 0, .p1 = 0,
+                .r = @floatCast(@as(f32, @floatFromInt(col.r)) / 255.0 * sa),
+                .g = @floatCast(@as(f32, @floatFromInt(col.g)) / 255.0 * sa),
+                .b = @floatCast(@as(f32, @floatFromInt(col.b)) / 255.0 * sa),
+                .a = sa,
+            };
+            vi += 1;
+        }
+    }
+    if (g_metal_batch and f.clip_depth == 0) {
+        // unclipped solid fill -> batch for frame-persistent pass
+        const st: u32 = @intCast(g_mbatch.items.len);
+        g_mbatch.ensureTotalCapacity(std.heap.page_allocator, st + nv) catch @panic("canvas: OOM mbatch");
+        var vi2: usize = 0;
+        while (vi2 < nv) : (vi2 += 1) g_mbatch.append(std.heap.page_allocator, vbuf[vi2]) catch {};
+        g_msegs.append(std.heap.page_allocator, .{ .start = st, .count = @intCast(nv), .kind = 0, .col = col }) catch {};
+        return;
+    }
+    const tdesc = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 80, w, h, false);
+    const tex = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newTextureWithDescriptor:"), tdesc);
+    if (tex == null) @panic("canvas: metal texture failed");
+    // clear to transparent black; blend via alpha in shader? v1: opaque col,
+    // composite CPU-side by coverage — clear alpha 0, fragment returns col*a?
+    // Simplest honest v1: clear (0,0,0,0) not expressible in BGRA unorm alpha —
+    // use clear color = col, draw tris, then composite only tri pixels? That
+    // loses AA. v1: draw with alpha col; clear black; readback gives premul —
+    // composite src-over CPU-side using alpha channel.
+    const rpd = mtlSend(MTLId, mtlCls("MTLRenderPassDescriptor"), mtlSel("renderPassDescriptor"));
+    const ratts = mtlSend(MTLId, rpd, mtlSel("colorAttachments"));
+    const ratt0 = mtlSend1(MTLId, u64, ratts, mtlSel("objectAtIndexedSubscript:"), @as(u64, 0));
+    mtlSend1(void, MTLId, ratt0, mtlSel("setTexture:"), tex);
+    const CC = extern struct { red: f64, green: f64, blue: f64, alpha: f64 };
+    mtlSend1(void, CC, ratt0, mtlSel("setClearColor:"), CC{ .red = 0, .green = 0, .blue = 0, .alpha = 0 });
+    mtlSend1(void, u64, ratt0, mtlSel("setLoadAction:"), @as(u64, 2));
+    const cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer"));
+    const enc = mtlSend1(MTLId, MTLId, cb, mtlSel("renderCommandEncoderWithDescriptor:"), rpd);
+    mtlSend1(void, MTLId, enc, mtlSel("setRenderPipelineState:"), mtl_pipe);
+    const mbuf = mtlSend3(MTLId, [*]const u8, u64, u64, mtl_dev, mtlSel("newBufferWithBytes:length:options:"), @ptrCast(vbuf.ptr), nv * @sizeOf(MVtx), @as(u64, 0));
+    mtlSend3(void, MTLId, u64, u64, enc, mtlSel("setVertexBuffer:offset:atIndex:"), mbuf, @as(u64, 0), @as(u64, 0));
+    mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, nv));
+    mtlSend(void, enc, mtlSel("endEncoding"));
+    mtlSend(void, cb, mtlSel("commit"));
+    mtlSend(void, cb, mtlSel("waitUntilCompleted"));
+    const npix = @as(usize, w) * @as(usize, h);
+    const buf = std.heap.page_allocator.alloc(u8, npix * 4) catch @panic("canvas: OOM mtl readback");
+    defer std.heap.page_allocator.free(buf);
+    const breg = Region{ .origin = .{ .x = 0, .y = 0, .z = 0 }, .size = .{ .width = w, .height = h, .depth = 1 } };
+    mtlSend4(void, [*]u8, u64, Region, u64, tex, mtlSel("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), buf.ptr, w * 4, breg, @as(u64, 0));
+    // composite 4x readback -> 1x straight-alpha source-over
+    var oy: usize = 0;
+    while (oy < oh) : (oy += 1) {
+        var ox: usize = 0;
+        while (ox < ow) : (ox += 1) {
+            var aa: u32 = 0;
+            var dy: usize = 0;
+            while (dy < 4) : (dy += 1) {
+                var dx: usize = 0;
+                while (dx < 4) : (dx += 1) {
+                    const i = (oy * 4 + dy) * @as(usize, w) + (ox * 4 + dx);
+                    aa += buf[i * 4 + 3];
+                }
+            }
+            if (aa == 0) continue;
+            const cc = clipCov(f, @as(f32, @floatFromInt(ox)) + 0.5, @as(f32, @floatFromInt(oy)) + 0.5);
+            if (cc <= 0.0) continue;
+            const fa = (@as(f32, @floatFromInt(aa)) / 16.0 / 255.0) * cc;
+            if (fa <= 0.0) continue;
+            const ai: u32 = @intFromFloat(@round(fa * 255.0));
+            const idx = oy * @as(usize, f.w) + ox;
+            blendInto(&f.px[idx], col.r, col.g, col.b, ai);
+        }
+    }
+}
+
+~pub tor metal.pathfill { f: *Frame<frame>, p: i64, r: f64, g: f64, b: f64, a: f64, evenodd: i64 }
+
+~proc metal.pathfill|zig {
+    const pd = pathAt(p) orelse return;
+    flattenPath(pd, ctmOf(f), &g_flat_pts, &g_flat_counts);
+    const col = colOf(r, g, b, a);
+    if (col.a == 0) return;
+    // evenodd contours: earClip assumes simple polygons; evenodd handled by
+    // clipCov? No — evenodd needs winding-aware triangulation. v1: earClip
+    // per contour + rely on contour orientation? Honest v1: treat each
+    // contour independently (nonzero-style union of contours) — evenodd
+    // holes need subtraction, named delta for v1.
+    metalDrawTris(f, g_flat_pts.items, col, evenodd != 0);
+}
+
+// ---- evenodd via stencil parity -----------------------------------------
+// Two extra pipelines: S = color-write-off + stencil invert (parity mask);
+// T = color + stencil-test-equal-1 (emit fill only where odd coverage).
+// Nonzero winding stays on the union-tri path (named delta: winding holes).
+
+var mtl_pipeS: MTLId = null;
+var mtl_pipeT: MTLId = null;
+var mtl_dsParity: MTLId = null;
+var mtl_dsTest: MTLId = null;
+
+fn mtlStencilDesc(cmp: u64, passOp: u64) MTLId {
+    const sd = mtlSend(MTLId, mtlCls("MTLStencilDescriptor"), mtlSel("new"));
+    mtlSend1(void, u64, sd, mtlSel("setStencilCompareFunction:"), cmp);
+    mtlSend1(void, u64, sd, mtlSel("setStencilFailureOperation:"), @as(u64, 0)); // Keep
+    mtlSend1(void, u64, sd, mtlSel("setDepthFailureOperation:"), @as(u64, 0));
+    mtlSend1(void, u64, sd, mtlSel("setDepthStencilPassOperation:"), passOp);
+    mtlSend1(void, u64, sd, mtlSel("setReadMask:"), @as(u64, 255));
+    mtlSend1(void, u64, sd, mtlSel("setWriteMask:"), @as(u64, 255));
+    return sd;
+}
+
+fn mtlEnsureEO() bool {
+    if (mtl_pipeT != null) return true;
+    if (!mtlEnsure()) return false;
+    const pool = objc_autoreleasePoolPush();
+    defer objc_autoreleasePoolPop(pool);
+    // stencil states: parity = Always/Invert; test = Equal/Keep
+    const dsdP = mtlSend(MTLId, mtlCls("MTLDepthStencilDescriptor"), mtlSel("new"));
+    mtlSend1(void, MTLId, dsdP, mtlSel("setFrontFaceStencil:"), mtlStencilDesc(7, 5)); // Always, Invert
+    mtlSend1(void, MTLId, dsdP, mtlSel("setBackFaceStencil:"), mtlStencilDesc(7, 5));
+    mtl_dsParity = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newDepthStencilStateWithDescriptor:"), dsdP);
+    const dsdT = mtlSend(MTLId, mtlCls("MTLDepthStencilDescriptor"), mtlSel("new"));
+    mtlSend1(void, MTLId, dsdT, mtlSel("setFrontFaceStencil:"), mtlStencilDesc(3, 0)); // Equal, Keep
+    mtlSend1(void, MTLId, dsdT, mtlSel("setBackFaceStencil:"), mtlStencilDesc(3, 0));
+    mtl_dsTest = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newDepthStencilStateWithDescriptor:"), dsdT);
+    if (mtl_dsParity == null or mtl_dsTest == null) return false;
+    // pipelines: rebuild pdesc-equivalent for each
+    const mkPipe = struct {
+        fn go(dev: MTLId, lib: MTLId, writeMask: u64, ds: MTLId) MTLId {
+            const fnV = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr("mtlVert"));
+            const fnF = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr("mtlFrag"));
+            const pdesc = mtlSend(MTLId, mtlCls("MTLRenderPipelineDescriptor"), mtlSel("new"));
+            mtlSend1(void, MTLId, pdesc, mtlSel("setVertexFunction:"), fnV);
+            mtlSend1(void, MTLId, pdesc, mtlSel("setFragmentFunction:"), fnF);
+            const atts = mtlSend(MTLId, pdesc, mtlSel("colorAttachments"));
+            const att0 = mtlSend1(MTLId, u64, atts, mtlSel("objectAtIndexedSubscript:"), @as(u64, 0));
+            mtlSend1(void, u64, att0, mtlSel("setPixelFormat:"), @as(u64, 80));
+            mtlSend1(void, u64, att0, mtlSel("setWriteMask:"), writeMask); // 0=none, 15=all
+            mtlSend1(void, u64, pdesc, mtlSel("setStencilAttachmentPixelFormat:"), @as(u64, 253)); // Stencil8
+            if (ds != null) mtlSend1(void, MTLId, pdesc, mtlSel("setDepthStencilState:"), ds);
+            // NOTE: MTLRenderPipelineDescriptor has no setDepthStencilState —
+            // depth/stencil state binds on the ENCODER, not the pipeline.
+            var err: MTLId = null;
+            return mtlSend2(MTLId, MTLId, *MTLId, dev, mtlSel("newRenderPipelineStateWithDescriptor:error:"), pdesc, &err);
+        }
+    }.go;
+    mtl_pipeS = mkPipe(mtl_dev, mtl_lib, 0, null);
+    mtl_pipeT = mkPipe(mtl_dev, mtl_lib, 15, null);
+    return mtl_pipeS != null and mtl_pipeT != null;
+}
+
+// evenodd fill: pass1 stencil parity over all tris, pass2 emit where odd.
+fn metalDrawTrisEO(f: *Frame, col: Col) void {
+    if (g_metal_batch and f.clip_depth == 0) {
+        // batch eo seg: tris appended now, stencil sub-passes at flush
+        if (!mtlEnsureEO()) @panic("canvas: metal eo pipeline failed");
+        var tris = std.ArrayList(u32).empty;
+        defer tris.deinit(std.heap.page_allocator);
+        var base: usize = 0;
+        for (g_flat_counts.items) |nc| {
+            if (nc >= 3) earClip(g_flat_pts.items[base * 2 .. base * 2 + nc * 2], nc, @intCast(base), &tris);
+            base += nc;
+        }
+        if (tris.items.len == 0) return;
+        const st: u32 = @intCast(g_mbatch.items.len);
+        const ntri = tris.items.len / 3;
+        const sa = (@as(f32, @floatFromInt(col.a)) / 255.0);
+        const fw = @as(f64, @floatFromInt(f.w));
+        const fh = @as(f64, @floatFromInt(f.h));
+        g_mbatch.ensureTotalCapacity(std.heap.page_allocator, st + ntri * 3) catch @panic("canvas: OOM mbatch");
+        var ti: usize = 0;
+        while (ti < tris.items.len) : (ti += 3) {
+            var k: usize = 0;
+            while (k < 3) : (k += 1) {
+                const pi = tris.items[ti + k];
+                const px = g_flat_pts.items[@as(usize, @intCast(pi)) * 2];
+                const py = g_flat_pts.items[@as(usize, @intCast(pi)) * 2 + 1];
+                g_mbatch.append(std.heap.page_allocator, .{
+                    .x = @floatCast(px / fw * 2.0 - 1.0),
+                    .y = @floatCast(1.0 - py / fh * 2.0),
+                    .p0 = 0, .p1 = 0,
+                    .r = @floatCast(@as(f32, @floatFromInt(col.r)) / 255.0 * sa),
+                    .g = @floatCast(@as(f32, @floatFromInt(col.g)) / 255.0 * sa),
+                    .b = @floatCast(@as(f32, @floatFromInt(col.b)) / 255.0 * sa),
+                    .a = sa,
+                }) catch {};
+                k += 1;
+            }
+        }
+        g_msegs.append(std.heap.page_allocator, .{ .start = st, .count = @intCast(ntri * 3), .kind = 1, .col = col }) catch {};
+        return;
+    }
+    mtlBatchFlush(f.px, f.w, f.h);
+    if (!mtlEnsureEO()) @panic("canvas: metal eo pipeline failed");
+    var tris = std.ArrayList(u32).empty;
+    defer tris.deinit(std.heap.page_allocator);
+    var base: usize = 0;
+    for (g_flat_counts.items) |nc| {
+        if (nc >= 3) earClip(g_flat_pts.items[base * 2 .. base * 2 + nc * 2], nc, @intCast(base), &tris);
+        base += nc;
+    }
+    if (tris.items.len == 0) return;
+    const pool = objc_autoreleasePoolPush();
+    defer objc_autoreleasePoolPop(pool);
+    // 2x supersample: the per-call EO path is where glyph edges land;
+    // render at 2x, then box-downsample to the output pixel. This gives
+    // coverage AA without relying on MSAA pipeline support.
+    const ow: u64 = f.w;
+    const oh: u64 = f.h;
+    const w: u64 = ow * 4;
+    const h: u64 = oh * 4;
+    // color texture
+    const tdesc = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 80, w, h, false);
+    const tex = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newTextureWithDescriptor:"), tdesc);
+    // stencil texture (format 253, usage RenderTarget=4)
+    const sdesc = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 253, w, h, false);
+    mtlSend1(void, u64, sdesc, mtlSel("setUsage:"), @as(u64, 4));
+    const stex = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newTextureWithDescriptor:"), sdesc);
+    if (tex == null or stex == null) @panic("canvas: metal eo texture failed");
+    // vertex buffer (same as union path)
+    const ntri = tris.items.len / 3;
+    const nv = ntri * 3;
+    const vbuf = std.heap.page_allocator.alloc(MVtx, nv) catch @panic("canvas: OOM mtl verts");
+    defer std.heap.page_allocator.free(vbuf);
+    const sa = (@as(f32, @floatFromInt(col.a)) / 255.0);
+    var vi: usize = 0;
+    var ti: usize = 0;
+    while (ti < tris.items.len) : (ti += 3) {
+        var k: usize = 0;
+        while (k < 3) : (k += 1) {
+            const pi = tris.items[ti + k];
+            const px = g_flat_pts.items[@as(usize, @intCast(pi)) * 2];
+            const py = g_flat_pts.items[@as(usize, @intCast(pi)) * 2 + 1];
+            vbuf[vi] = .{
+                .x = @floatCast(px / @as(f64, @floatFromInt(f.w)) * 2.0 - 1.0),
+                .y = @floatCast(1.0 - py / @as(f64, @floatFromInt(f.h)) * 2.0),
+                .p0 = 0, .p1 = 0,
+                .r = @floatCast(@as(f32, @floatFromInt(col.r)) / 255.0 * sa),
+                .g = @floatCast(@as(f32, @floatFromInt(col.g)) / 255.0 * sa),
+                .b = @floatCast(@as(f32, @floatFromInt(col.b)) / 255.0 * sa),
+                .a = sa,
+            };
+            vi += 1;
+        }
+    }
+    const mbuf = mtlSend3(MTLId, [*]const u8, u64, u64, mtl_dev, mtlSel("newBufferWithBytes:length:options:"), @ptrCast(vbuf.ptr), nv * @sizeOf(MVtx), @as(u64, 0));
+    // pass 1: stencil parity — depth/stencil only, no color attachment needed?
+    // Render pass requires colorAttachments[0].texture may be null; use tex
+    // with writes masked off anyway (belt & suspenders).
+    const rpd1 = mtlSend(MTLId, mtlCls("MTLRenderPassDescriptor"), mtlSel("renderPassDescriptor"));
+    const a1 = mtlSend(MTLId, rpd1, mtlSel("colorAttachments"));
+    const aa1 = mtlSend1(MTLId, u64, a1, mtlSel("objectAtIndexedSubscript:"), @as(u64, 0));
+    mtlSend1(void, MTLId, aa1, mtlSel("setTexture:"), tex);
+    mtlSend1(void, u64, aa1, mtlSel("setLoadAction:"), @as(u64, 2));
+    const ds1 = mtlSend(MTLId, rpd1, mtlSel("stencilAttachment"));
+    mtlSend1(void, MTLId, ds1, mtlSel("setTexture:"), stex);
+    mtlSend1(void, u64, ds1, mtlSel("setLoadAction:"), @as(u64, 2)); // clear
+    mtlSend1(void, u64, ds1, mtlSel("setStoreAction:"), @as(u64, 1)); // store
+    mtlSend1(void, u64, ds1, mtlSel("setClearStencil:"), @as(u64, 0));
+    const cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer"));
+    const enc = mtlSend1(MTLId, MTLId, cb, mtlSel("renderCommandEncoderWithDescriptor:"), rpd1);
+    mtlSend1(void, MTLId, enc, mtlSel("setRenderPipelineState:"), mtl_pipeS);
+    mtlSend1(void, MTLId, enc, mtlSel("setDepthStencilState:"), mtl_dsParity);
+    mtlSend3(void, MTLId, u64, u64, enc, mtlSel("setVertexBuffer:offset:atIndex:"), mbuf, @as(u64, 0), @as(u64, 0));
+    mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, nv));
+    mtlSend(void, enc, mtlSel("endEncoding"));
+    // pass 2: emit fill where stencil==1 — fullscreen tri, col uniform
+    var fverts = [_]MVtx{
+        .{ .x = -1, .y = -1, .p0 = 0, .p1 = 0, .r = 0, .g = 0, .b = 0, .a = 0 },
+        .{ .x = 3, .y = -1, .p0 = 0, .p1 = 0, .r = 0, .g = 0, .b = 0, .a = 0 },
+        .{ .x = -1, .y = 3, .p0 = 0, .p1 = 0, .r = 0, .g = 0, .b = 0, .a = 0 },
+    };
+    var fv: usize = 0;
+    while (fv < fverts.len) : (fv += 1) {
+        fverts[fv].r = @floatCast(@as(f32, @floatFromInt(col.r)) / 255.0 * sa);
+        fverts[fv].g = @floatCast(@as(f32, @floatFromInt(col.g)) / 255.0 * sa);
+        fverts[fv].b = @floatCast(@as(f32, @floatFromInt(col.b)) / 255.0 * sa);
+        fverts[fv].a = sa;
+    }
+    const fbuf = mtlSend3(MTLId, [*]const u8, u64, u64, mtl_dev, mtlSel("newBufferWithBytes:length:options:"), @ptrCast(&fverts), 3 * @sizeOf(MVtx), @as(u64, 0));
+    const rpd2 = mtlSend(MTLId, mtlCls("MTLRenderPassDescriptor"), mtlSel("renderPassDescriptor"));
+    const a2 = mtlSend(MTLId, rpd2, mtlSel("colorAttachments"));
+    const aa2 = mtlSend1(MTLId, u64, a2, mtlSel("objectAtIndexedSubscript:"), @as(u64, 0));
+    mtlSend1(void, MTLId, aa2, mtlSel("setTexture:"), tex);
+    mtlSend1(void, u64, aa2, mtlSel("setLoadAction:"), @as(u64, 2)); // clear (rewrites color att)
+    const ds2 = mtlSend(MTLId, rpd2, mtlSel("stencilAttachment"));
+    mtlSend1(void, MTLId, ds2, mtlSel("setTexture:"), stex);
+    mtlSend1(void, u64, ds2, mtlSel("setLoadAction:"), @as(u64, 1)); // LOAD parity
+    mtlSend1(void, u64, ds2, mtlSel("setStoreAction:"), @as(u64, 0)); // dontCare
+    const CC2 = extern struct { red: f64, green: f64, blue: f64, alpha: f64 };
+    mtlSend1(void, CC2, aa2, mtlSel("setClearColor:"), CC2{ .red = 0, .green = 0, .blue = 0, .alpha = 0 });
+    const enc2 = mtlSend1(MTLId, MTLId, cb, mtlSel("renderCommandEncoderWithDescriptor:"), rpd2);
+    mtlSend1(void, MTLId, enc2, mtlSel("setRenderPipelineState:"), mtl_pipeT);
+    mtlSend1(void, MTLId, enc2, mtlSel("setDepthStencilState:"), mtl_dsTest);
+    mtlSend1(void, u64, enc2, mtlSel("setStencilReferenceValue:"), @as(u64, 1));
+    mtlSend3(void, MTLId, u64, u64, enc2, mtlSel("setVertexBuffer:offset:atIndex:"), fbuf, @as(u64, 0), @as(u64, 0));
+    mtlSend3(void, u64, u64, u64, enc2, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, 3));
+    mtlSend(void, enc2, mtlSel("endEncoding"));
+    mtlSend(void, cb, mtlSel("commit"));
+    mtlSend(void, cb, mtlSel("waitUntilCompleted"));
+    // readback + composite (same as union path)
+    const npix = @as(usize, w) * @as(usize, h);
+    const buf = std.heap.page_allocator.alloc(u8, npix * 4) catch @panic("canvas: OOM mtl readback");
+    defer std.heap.page_allocator.free(buf);
+    const breg = Region{ .origin = .{ .x = 0, .y = 0, .z = 0 }, .size = .{ .width = w, .height = h, .depth = 1 } };
+    mtlSend4(void, [*]u8, u64, Region, u64, tex, mtlSel("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), buf.ptr, w * 4, breg, @as(u64, 0));
+    var oy: usize = 0;
+    while (oy < oh) : (oy += 1) {
+        var ox: usize = 0;
+        while (ox < ow) : (ox += 1) {
+            var aa: u32 = 0;
+            var dy: usize = 0;
+            while (dy < 4) : (dy += 1) {
+                var dx: usize = 0;
+                while (dx < 4) : (dx += 1) {
+                    const i = (oy * 4 + dy) * @as(usize, w) + (ox * 4 + dx);
+                    aa += buf[i * 4 + 3];
+                }
+            }
+            if (aa == 0) continue;
+            const cc = clipCov(f, @as(f32, @floatFromInt(ox)) + 0.5, @as(f32, @floatFromInt(oy)) + 0.5);
+            if (cc <= 0.0) continue;
+            const fa = (@as(f32, @floatFromInt(aa)) / 16.0 / 255.0) * cc;
+            if (fa <= 0.0) continue;
+            const ai: u32 = @intFromFloat(@round(fa * 255.0));
+            const idx = oy * @as(usize, f.w) + ox;
+            // blendInto takes straight RGBA; col is already straight. The
+            // old rr/16 path double-multiplied premultiplied readback and
+            // shifted edge hue/ink mass.
+            blendInto(&f.px[idx], col.r, col.g, col.b, ai);
+        }
+    }
+}
+
+// ---- frame-persistent batch: consecutive unclipped solid fills -> 1 pass --
+// Ordering contract: g_mbatch holds GPU-destined verts emitted while
+// clip_depth==0. EVERY px-writing or clip-state verb flushes first, so
+// batch contents always precede the next CPU-side write in op order.
+
+var g_mbatch = std.ArrayList(MVtx).empty;
+const MSeg = struct { start: u32, count: u32, kind: u8, col: Col }; // kind 0=solid 1=eo
+var g_msegs = std.ArrayList(MSeg).empty;
+
+fn mtlBatchFlush(px: [*]u32, w: u32, h: u32) void {
+    if (g_mbatch.items.len == 0) return;
+    const pool = objc_autoreleasePoolPush();
+    defer objc_autoreleasePoolPop(pool);
+    if (!mtlEnsure() or !mtlEnsureEO()) @panic("canvas: metal device unavailable");
+    const sw: u64 = w;
+    const sh: u64 = h;
+    const nv = g_mbatch.items.len;
+    const tdesc = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 80, sw, sh, false);
+    mtlSend1(void, u64, tdesc, mtlSel("setUsage:"), @as(u64, 4));
+    const tex = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newTextureWithDescriptor:"), tdesc);
+    const rdesc = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 80, sw, sh, false);
+    mtlSend1(void, u64, rdesc, mtlSel("setUsage:"), @as(u64, 5)); // renderTarget|shaderRead
+    const rtex = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newTextureWithDescriptor:"), rdesc);
+    const sdesc = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 253, sw, sh, false);
+    mtlSend1(void, u64, sdesc, mtlSel("setUsage:"), @as(u64, 4));
+    const stex = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newTextureWithDescriptor:"), sdesc);
+    if (tex == null or rtex == null or stex == null) @panic("canvas: metal batch texture failed");
+    const vbuf = mtlSend3(MTLId, [*]const u8, u64, u64, mtl_dev, mtlSel("newBufferWithBytes:length:options:"), @ptrCast(g_mbatch.items.ptr), nv * @sizeOf(MVtx), @as(u64, 0));
+    const cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer"));
+    const CC = extern struct { red: f64, green: f64, blue: f64, alpha: f64 };
+    var enc: MTLId = null;
+    var firstPass = true;
+    const beginPass = struct {
+        fn go(cb_: MTLId, texx: MTLId, rtx: MTLId, stexx: ?MTLId, clearStencil: bool, loadColor: bool) MTLId {
+            const rpd = mtlSend(MTLId, mtlCls("MTLRenderPassDescriptor"), mtlSel("renderPassDescriptor"));
+            const ratts = mtlSend(MTLId, rpd, mtlSel("colorAttachments"));
+            const ratt0 = mtlSend1(MTLId, u64, ratts, mtlSel("objectAtIndexedSubscript:"), @as(u64, 0));
+            mtlSend1(void, MTLId, ratt0, mtlSel("setTexture:"), texx);
+            if (!loadColor) {
+                mtlSend1(void, CC, ratt0, mtlSel("setClearColor:"), CC{ .red = 0, .green = 0, .blue = 0, .alpha = 0 });
+                mtlSend1(void, u64, ratt0, mtlSel("setLoadAction:"), @as(u64, 2));
+            } else {
+                mtlSend1(void, u64, ratt0, mtlSel("setLoadAction:"), @as(u64, 1));
+            }
+            _ = rtx;
+            mtlSend1(void, u64, ratt0, mtlSel("setStoreAction:"), @as(u64, 1)); // store
+
+            if (stexx) |sx| {
+                const ds = mtlSend(MTLId, rpd, mtlSel("stencilAttachment"));
+                mtlSend1(void, MTLId, ds, mtlSel("setTexture:"), sx);
+                mtlSend1(void, u64, ds, mtlSel("setLoadAction:"), if (clearStencil) @as(u64, 2) else @as(u64, 1));
+                mtlSend1(void, u64, ds, mtlSel("setStoreAction:"), @as(u64, 1));
+                if (clearStencil) mtlSend1(void, u64, ds, mtlSel("setClearStencil:"), @as(u64, 0));
+            }
+            return mtlSend1(MTLId, MTLId, cb_, mtlSel("renderCommandEncoderWithDescriptor:"), rpd);
+        }
+    }.go;
+    const endEnc = struct {
+        fn go(e: MTLId) void { if (e != null) mtlSend(void, e, mtlSel("endEncoding")); }
+    }.go;
+    var si: usize = 0;
+    while (si < g_msegs.items.len) : (si += 1) {
+        const seg = g_msegs.items[si];
+        if (seg.kind == 0) {
+            if (enc == null) {
+                enc = beginPass(cb, tex, rtex, null, false, !firstPass);
+                firstPass = false;
+                mtlSend1(void, MTLId, enc, mtlSel("setRenderPipelineState:"), mtl_pipe);
+                mtlSend3(void, MTLId, u64, u64, enc, mtlSel("setVertexBuffer:offset:atIndex:"), vbuf, @as(u64, 0), @as(u64, 0));
+            }
+            mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, seg.start), @as(u64, seg.count));
+            continue;
+        }
+        // eo seg: flush open encoder, stencil parity pass, emit pass
+        endEnc(enc); enc = null;
+        const e1 = beginPass(cb, tex, rtex, stex, true, true);
+        mtlSend1(void, MTLId, e1, mtlSel("setRenderPipelineState:"), mtl_pipeS);
+        mtlSend1(void, MTLId, e1, mtlSel("setDepthStencilState:"), mtl_dsParity);
+        mtlSend3(void, MTLId, u64, u64, e1, mtlSel("setVertexBuffer:offset:atIndex:"), vbuf, @as(u64, 0), @as(u64, 0));
+        mtlSend3(void, u64, u64, u64, e1, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, seg.start), @as(u64, seg.count));
+        endEnc(e1);
+        const sa = (@as(f32, @floatFromInt(seg.col.a)) / 255.0);
+        var fv = [_]MVtx{
+            .{ .x = -1, .y = -1, .p0 = 0, .p1 = 0, .r = 0, .g = 0, .b = 0, .a = 0 },
+            .{ .x = 3, .y = -1, .p0 = 0, .p1 = 0, .r = 0, .g = 0, .b = 0, .a = 0 },
+            .{ .x = -1, .y = 3, .p0 = 0, .p1 = 0, .r = 0, .g = 0, .b = 0, .a = 0 },
+        };
+        var fk: usize = 0;
+        while (fk < 3) : (fk += 1) {
+            fv[fk].r = @floatCast(@as(f32, @floatFromInt(seg.col.r)) / 255.0 * sa);
+            fv[fk].g = @floatCast(@as(f32, @floatFromInt(seg.col.g)) / 255.0 * sa);
+            fv[fk].b = @floatCast(@as(f32, @floatFromInt(seg.col.b)) / 255.0 * sa);
+            fv[fk].a = sa;
+        }
+        const fbuf = mtlSend3(MTLId, [*]const u8, u64, u64, mtl_dev, mtlSel("newBufferWithBytes:length:options:"), @ptrCast(&fv), 3 * @sizeOf(MVtx), @as(u64, 0));
+        const e2 = beginPass(cb, tex, rtex, stex, false, true);
+        mtlSend1(void, MTLId, e2, mtlSel("setRenderPipelineState:"), mtl_pipeT);
+        mtlSend1(void, MTLId, e2, mtlSel("setDepthStencilState:"), mtl_dsTest);
+        mtlSend1(void, u64, e2, mtlSel("setStencilReferenceValue:"), @as(u64, 1));
+        mtlSend3(void, MTLId, u64, u64, e2, mtlSel("setVertexBuffer:offset:atIndex:"), fbuf, @as(u64, 0), @as(u64, 0));
+        mtlSend3(void, u64, u64, u64, e2, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, 3));
+        endEnc(e2);
+    }
+    endEnc(enc);
+    mtlSend(void, cb, mtlSel("commit"));
+    mtlSend(void, cb, mtlSel("waitUntilCompleted"));
+    const st = mtlSend(MTLId, cb, mtlSel("status"));
+    const er = mtlSend(MTLId, cb, mtlSel("error"));
+    std.debug.print("batchflush status={?} err={?}\n", .{ st, er });
+    const npix = @as(usize, @intCast(sw)) * @as(usize, @intCast(sh));
+    const buf = std.heap.page_allocator.alloc(u8, npix * 4) catch @panic("canvas: OOM mtl readback");
+    defer std.heap.page_allocator.free(buf);
+    const breg = Region{ .origin = .{ .x = 0, .y = 0, .z = 0 }, .size = .{ .width = sw, .height = sh, .depth = 1 } };
+    mtlSend4(void, [*]u8, u64, Region, u64, rtex, mtlSel("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), buf.ptr, sw * 4, breg, @as(u64, 0));
+    var i: usize = 0;
+    while (i < npix) : (i += 1) {
+        const bb = buf[i * 4]; const gg = buf[i * 4 + 1]; const rr = buf[i * 4 + 2]; const aa = buf[i * 4 + 3];
+        if (aa == 0) continue;
+        const fa = @as(f32, @floatFromInt(aa)) / 255.0;
+        const ai: u32 = @intFromFloat(@round(fa * 255.0));
+        blendInto(&px[i], rr, gg, bb, ai);
+    }
+    g_mbatch.clearRetainingCapacity();
+    g_msegs.clearRetainingCapacity();
+}
+
+// ---- Metal stroke tessellation: segment quads + round joint/cap fans -----
+// v1: round joins+caps for all join/cap kinds (miter/bevel named delta —
+// round is the visually closest superset for gate fixtures).
+
+fn mtlEmitTri(vb: *std.ArrayList(MVtx), f: *Frame, x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64, col: Col) void {
+    const sa = (@as(f32, @floatFromInt(col.a)) / 255.0);
+    const cr = @as(f32, @floatFromInt(col.r)) / 255.0 * sa;
+    const cg = @as(f32, @floatFromInt(col.g)) / 255.0 * sa;
+    const cb = @as(f32, @floatFromInt(col.b)) / 255.0 * sa;
+    const fw = @as(f64, @floatFromInt(f.w));
+    const fh = @as(f64, @floatFromInt(f.h));
+    const pts = [3][2]f64{ .{ x0, y0 }, .{ x1, y1 }, .{ x2, y2 } };
+    var k: usize = 0;
+    while (k < 3) : (k += 1) {
+        vb.append(std.heap.page_allocator, .{
+            .x = @floatCast(pts[k][0] / fw * 2.0 - 1.0),
+            .y = @floatCast(1.0 - pts[k][1] / fh * 2.0),
+            .p0 = 0, .p1 = 0,
+            .r = cr, .g = cg, .b = cb, .a = sa,
+        }) catch {};
+    }
+}
+
+fn metalStrokeTris(f: *Frame, pd: *const PathData, sw: f64, col: Col) void {
+    if (sw <= 0 or col.a == 0) return;
+    flattenPath(pd, ctmOf(f), &g_flat_pts, &g_flat_counts);
+    var vb = std.ArrayList(MVtx).empty;
+    defer vb.deinit(std.heap.page_allocator);
+    const half = sw / 2.0;
+    const fanN: usize = 8;
+    var base: usize = 0;
+    for (g_flat_counts.items) |n| {
+        if (n < 2) { base += n; continue; }
+        const closed = n >= 3;
+        const segEnd: usize = if (closed) n else n - 1;
+        // segment quads
+        var s: usize = 0;
+        while (s < segEnd) : (s += 1) {
+            const a = base + s;
+            const b = base + (s + 1) % n;
+            const ax = g_flat_pts.items[a * 2]; const ay = g_flat_pts.items[a * 2 + 1];
+            const bx = g_flat_pts.items[b * 2]; const by = g_flat_pts.items[b * 2 + 1];
+            const dx = bx - ax; const dy = by - ay;
+            const len = @sqrt(dx * dx + dy * dy);
+            if (len < 1e-9) continue;
+            const nx = -dy / len * half; const ny = dx / len * half;
+            mtlEmitTri(&vb, f, ax + nx, ay + ny, bx + nx, by + ny, bx - nx, by - ny, col);
+            mtlEmitTri(&vb, f, ax + nx, ay + ny, bx - nx, by - ny, ax - nx, ay - ny, col);
+        }
+        // joint fans at interior vertices (round join approx for all kinds)
+        const jointStart: usize = if (closed) 0 else 1;
+        const jointEnd: usize = if (closed) n else n - 1;
+        var j: usize = jointStart;
+        while (j < jointEnd) : (j += 1) {
+            const vi = base + j;
+            const vx = g_flat_pts.items[vi * 2]; const vy = g_flat_pts.items[vi * 2 + 1];
+            var k: usize = 0;
+            while (k < fanN) : (k += 1) {
+                const a0 = @as(f64, @floatFromInt(k)) / @as(f64, @floatFromInt(fanN)) * 6.283185307179586;
+                const a1 = @as(f64, @floatFromInt(k + 1)) / @as(f64, @floatFromInt(fanN)) * 6.283185307179586;
+                mtlEmitTri(&vb, f, vx, vy,
+                    vx + @cos(a0) * half, vy + @sin(a0) * half,
+                    vx + @cos(a1) * half, vy + @sin(a1) * half, col);
+            }
+        }
+        // round caps at open ends
+        if (!closed and n >= 2) {
+            const ends = [2]usize{ base, base + n - 1 };
+            var e: usize = 0;
+            while (e < 2) : (e += 1) {
+                const vi = ends[e];
+                const vx = g_flat_pts.items[vi * 2]; const vy = g_flat_pts.items[vi * 2 + 1];
+                var k: usize = 0;
+                while (k < fanN) : (k += 1) {
+                    const a0 = @as(f64, @floatFromInt(k)) / @as(f64, @floatFromInt(fanN)) * 6.283185307179586;
+                    const a1 = @as(f64, @floatFromInt(k + 1)) / @as(f64, @floatFromInt(fanN)) * 6.283185307179586;
+                    mtlEmitTri(&vb, f, vx, vy,
+                        vx + @cos(a0) * half, vy + @sin(a0) * half,
+                        vx + @cos(a1) * half, vy + @sin(a1) * half, col);
+                }
+            }
+        }
+        base += n;
+    }
+    if (vb.items.len == 0) return;
+    if (f.clip_depth == 0) {
+        g_mbatch.ensureTotalCapacity(std.heap.page_allocator, g_mbatch.items.len + vb.items.len) catch @panic("canvas: OOM mbatch");
+        for (vb.items) |v| g_mbatch.append(std.heap.page_allocator, v) catch {};
+        return;
+    }
+    // clipped stroke: reuse per-call texture path via a synthetic fill of the
+    // stroke tris — emit through metalDrawTris-style immediate pass.
+    // Simplest correct: rasterize stroke tris into g_flat_pts? They are tris
+    // not contours — write a tiny immediate path: reuse mtlBatchFlush target by
+    // drawing vb through the same machinery as metalDrawTris' clipped branch.
+    // For v1 correctness: fall back to software strokeContours for clipped.
+    strokeContours(f, pd, sw, false, col);
+    _ = &vb;
+}
+
+// ---- image decode + texture path (darwin host: ImageIO/CG) ---------------
+// image.decode.data: PNG/JPEG bytes -> CGImage -> RGBA registry -> handle.
+// draw.image: textured quad via dedicated pipeline (buffer-fetch verts
+// carry pos+uv+col). Per-call immediate v1 (named: not batched yet).
+
+extern fn CFDataCreate(alloc: ?*anyopaque, bytes: ?[*]const u8, len: usize) callconv(.c) MTLId;
+extern fn CGImageSourceCreateWithData(data: MTLId, opts: ?*anyopaque) callconv(.c) MTLId;
+extern fn CGImageSourceCreateImageAtIndex(src: MTLId, idx: usize, opts: ?*anyopaque) callconv(.c) MTLId;
+extern fn CGImageGetWidth(img: MTLId) callconv(.c) usize;
+extern fn CGImageGetHeight(img: MTLId) callconv(.c) usize;
+extern fn CGColorSpaceCreateDeviceRGB() callconv(.c) MTLId;
+extern fn CGBitmapContextCreate(data: ?*anyopaque, w: usize, h: usize, bpc: usize, bpr: usize, space: MTLId, info: u32) callconv(.c) MTLId;
+extern fn CGBitmapContextGetData(ctx: MTLId) callconv(.c) ?*anyopaque;
+extern fn CGContextDrawImage(ctx: MTLId, rect: NSRectD, img: MTLId) callconv(.c) void;
+const NSRectD = extern struct { x: f64, y: f64, w: f64, h: f64 };
+
+const MtlImg = struct { w: u32, h: u32, px: []u8 };
+var g_imgs = std.ArrayList(MtlImg).empty;
+var g_img_handles = std.ArrayList(i64).empty; // slot -> handle (1-based)
+
+fn imgSlot(h: i64) ?usize {
+    if (h <= 0) return null;
+    const i = @as(usize, @intCast(h - 1));
+    if (i >= g_imgs.items.len) return null;
+    return i;
+}
+
+~pub tor image.decode.data { data: string } | img i64 | err string
 ~proc image.decode.data|zig {
-    return .{ .err = "koru-native: image decode undeclared (no codec in kernel ABI)" };
+    const pool = objc_autoreleasePoolPush();
+    defer objc_autoreleasePoolPop(pool);
+    const bytes = data;
+    if (bytes.len == 0) { return .{ .err = "empty image data" }; }
+    const cfdata = CFDataCreate(null, bytes.ptr, bytes.len);
+    if (cfdata == null) { return .{ .err = "CFDataCreate failed" }; }
+    defer CFRelease(cfdata);
+    const src = CGImageSourceCreateWithData(cfdata, null);
+    if (src == null) { return .{ .err = "CGImageSourceCreateWithData failed" }; }
+    defer CFRelease(src);
+    const cgimg = CGImageSourceCreateImageAtIndex(src, 0, null);
+    if (cgimg == null) { return .{ .err = "CGImageSourceCreateImageAtIndex failed" }; }
+    defer CFRelease(cgimg);
+    const iw = CGImageGetWidth(cgimg);
+    const ih = CGImageGetHeight(cgimg);
+    if (iw == 0 or ih == 0 or iw > 4096 or ih > 4096) {
+        return .{ .err = "bad image dims" };
+    }
+    const n = iw * ih * 4;
+    const buf = std.heap.page_allocator.alloc(u8, n) catch return .{ .err = "OOM" };
+    const space = CGColorSpaceCreateDeviceRGB();
+    const ctx = CGBitmapContextCreate(null, iw, ih, 8, iw * 4, space, 2 | (2 << 12)); // premultipliedLast|byteOrder32Little (matches macos arm)
+    if (ctx == null) { std.heap.page_allocator.free(buf); std.debug.print("decerr:ctx\n",.{}); return .{ .err = "CGBitmapContextCreate failed" }; }
+    const dataPtr = CGBitmapContextGetData(ctx);
+    CGContextDrawImage(ctx, NSRectD{ .x = 0, .y = 0, .w = @floatFromInt(iw), .h = @floatFromInt(ih) }, cgimg);
+    @memcpy(buf[0..n], @as([*]const u8, @ptrCast(dataPtr))[0..n]);
+    CFRelease(ctx);
+    g_imgs.append(std.heap.page_allocator, .{ .w = @intCast(iw), .h = @intCast(ih), .px = buf }) catch {
+        std.heap.page_allocator.free(buf);
+        return .{ .err = "OOM img store" };
+    };
+    return .{ .img = @intCast(g_imgs.items.len) };
 }
 
 ~pub tor image.width { tex: i64 } -> i64
-~pub tor image.height { tex: i64 } -> i64
-~pub tor draw.image { f: *Frame<frame>, tex: i64, x: f64, y: f64, w: f64, h: f64 }
-
 ~proc image.width|zig {
-    _ = tex;
-    return 0;
+    const i = imgSlot(tex) orelse return 0;
+    return @intCast(g_imgs.items[i].w);
 }
-
+~pub tor image.height { tex: i64 } -> i64
 ~proc image.height|zig {
-    _ = tex;
-    return 0;
+    const i = imgSlot(tex) orelse return 0;
+    return @intCast(g_imgs.items[i].h);
 }
 
+// textured pipeline: vertex reads {pos f2, uv f2, col f4} 32B stride
+var mtl_pipeTex: MTLId = null;
+var mtl_samp: MTLId = null;
+const MTL_SHADER_TEX =
+    \\#include <metal_stdlib>
+    \\using namespace metal;
+    \\struct VTx { float2 pos; float2 uv; float4 col; };
+    \\struct VOut { float4 pos [[position]]; float2 uv; float4 col; };
+    \\vertex VOut mtlVertT(uint vid [[vertex_id]], constant VTx* v [[buffer(0)]]) {
+    \\    VTx t = v[vid];
+    \\    VOut o; o.pos = float4(t.pos, 0.0, 1.0); o.uv = t.uv; o.col = t.col; return o;
+    \\}
+    \\fragment float4 mtlFragT(VOut in [[stage_in]], texture2d<float> tx [[texture(0)]], sampler smp [[sampler(0)]]) {
+    \\    float4 t = tx.sample(smp, in.uv);
+    \\    return float4(t.rgb * in.col.rgb * t.a, t.a * in.col.a);
+    \\}
+;
+
+fn mtlEnsureTex() bool {
+    if (mtl_pipeTex != null) return true;
+    if (!mtlEnsure()) return false;
+    const pool = objc_autoreleasePoolPush();
+    defer objc_autoreleasePoolPop(pool);
+    var err: MTLId = null;
+    const lib = mtlSend3(MTLId, MTLId, MTLId, *MTLId, mtl_dev, mtlSel("newLibraryWithSource:options:error:"), cfStr(MTL_SHADER_TEX), null, &err);
+    if (lib == null) return false;
+    const fnV = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr("mtlVertT"));
+    const fnF = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr("mtlFragT"));
+    if (fnV == null or fnF == null) return false;
+    const pdesc = mtlSend(MTLId, mtlCls("MTLRenderPipelineDescriptor"), mtlSel("new"));
+    mtlSend1(void, MTLId, pdesc, mtlSel("setVertexFunction:"), fnV);
+    mtlSend1(void, MTLId, pdesc, mtlSel("setFragmentFunction:"), fnF);
+    const atts = mtlSend(MTLId, pdesc, mtlSel("colorAttachments"));
+    const att0 = mtlSend1(MTLId, u64, atts, mtlSel("objectAtIndexedSubscript:"), @as(u64, 0));
+    mtlSend1(void, u64, att0, mtlSel("setPixelFormat:"), @as(u64, 80));
+    var perr: MTLId = null;
+    mtl_pipeTex = mtlSend2(MTLId, MTLId, *MTLId, mtl_dev, mtlSel("newRenderPipelineStateWithDescriptor:error:"), pdesc, &perr);
+    if (mtl_pipeTex == null) return false;
+    const sd = mtlSend(MTLId, mtlCls("MTLSamplerDescriptor"), mtlSel("new"));
+    mtlSend1(void, u64, sd, mtlSel("setMinFilter:"), @as(u64, 2)); // linear
+    mtlSend1(void, u64, sd, mtlSel("setMagFilter:"), @as(u64, 2));
+    mtlSend1(void, u64, sd, mtlSel("setSAddressMode:"), @as(u64, 2)); // clamp
+    mtlSend1(void, u64, sd, mtlSel("setTAddressMode:"), @as(u64, 2));
+    mtl_samp = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newSamplerStateWithDescriptor:"), sd);
+    return mtl_samp != null;
+}
+
+const TVtx = extern struct { x: f32, y: f32, u: f32, v: f32, r: f32, g: f32, b: f32, a: f32 }; // 32B: pos@0 uv@8 col@16
+
+~pub tor draw.image { f: *Frame<frame>, tex: i64, x: f64, y: f64, w: f64, h: f64 }
 ~proc draw.image|zig {
-    // Unreachable: image.decode.data always errs, so step-image's err arm
-    // (magenta rect) runs instead. Panic rather than silently drop.
-    @panic("canvas: draw.image unreachable — decode is undeclared");
+    const i = imgSlot(tex) orelse return;
+    const im = &g_imgs.items[i];
+    if (!mtlEnsureTex()) @panic("canvas: metal tex pipeline failed");
+    mtlBatchFlush(f.px, f.w, f.h);
+    const pool = objc_autoreleasePoolPush();
+    defer objc_autoreleasePoolPop(pool);
+    const fw = @as(f64, @floatFromInt(f.w));
+    const fh = @as(f64, @floatFromInt(f.h));
+    const x0 = x; const y0 = y; const x1 = x + w; const y1 = y + h;
+    var verts = [_]TVtx{
+        .{ .x = @floatCast(x0 / fw * 2.0 - 1.0), .y = @floatCast(1.0 - y0 / fh * 2.0), .u = 0, .v = 0, .r = 1, .g = 1, .b = 1, .a = 1 },
+        .{ .x = @floatCast(x1 / fw * 2.0 - 1.0), .y = @floatCast(1.0 - y0 / fh * 2.0), .u = 1, .v = 0, .r = 1, .g = 1, .b = 1, .a = 1 },
+        .{ .x = @floatCast(x1 / fw * 2.0 - 1.0), .y = @floatCast(1.0 - y1 / fh * 2.0), .u = 1, .v = 1, .r = 1, .g = 1, .b = 1, .a = 1 },
+        .{ .x = @floatCast(x0 / fw * 2.0 - 1.0), .y = @floatCast(1.0 - y0 / fh * 2.0), .u = 0, .v = 0, .r = 1, .g = 1, .b = 1, .a = 1 },
+        .{ .x = @floatCast(x1 / fw * 2.0 - 1.0), .y = @floatCast(1.0 - y1 / fh * 2.0), .u = 1, .v = 1, .r = 1, .g = 1, .b = 1, .a = 1 },
+        .{ .x = @floatCast(x0 / fw * 2.0 - 1.0), .y = @floatCast(1.0 - y1 / fh * 2.0), .u = 0, .v = 1, .r = 1, .g = 1, .b = 1, .a = 1 },
+    };
+    const vbuf = mtlSend3(MTLId, [*]const u8, u64, u64, mtl_dev, mtlSel("newBufferWithBytes:length:options:"), @ptrCast(&verts), 6 * @sizeOf(TVtx), @as(u64, 0));
+    // upload image as BGRA texture (our px is RGBA -> need BGRA swap or use RGBA8 format 70? RGBA8Unorm=70)
+    const tdesc = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 70, @as(u64, im.w), @as(u64, im.h), false);
+    mtlSend1(void, u64, tdesc, mtlSel("setUsage:"), @as(u64, 5)); // shaderRead|renderTarget? shaderRead=1 renderTarget=4 -> 5
+    const itex = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newTextureWithDescriptor:"), tdesc);
+    if (itex == null) @panic("canvas: metal image texture failed");
+    const ireg = Region{ .origin = .{ .x = 0, .y = 0, .z = 0 }, .size = .{ .width = im.w, .height = im.h, .depth = 1 } };
+    mtlSend4(void, Region, u64, [*]const u8, u64, itex, mtlSel("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), ireg, @as(u64, 0), im.px.ptr, @as(u64, im.w * 4));
+    // render into frame-size texture, readback, composite (same as fills)
+    const tw: u64 = f.w; const th: u64 = f.h;
+    const ftex = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 80, tw, th, false);
+    const ftexo = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newTextureWithDescriptor:"), ftex);
+    const rpd = mtlSend(MTLId, mtlCls("MTLRenderPassDescriptor"), mtlSel("renderPassDescriptor"));
+    const ratts = mtlSend(MTLId, rpd, mtlSel("colorAttachments"));
+    const ratt0 = mtlSend1(MTLId, u64, ratts, mtlSel("objectAtIndexedSubscript:"), @as(u64, 0));
+    mtlSend1(void, MTLId, ratt0, mtlSel("setTexture:"), ftexo);
+    const CC = extern struct { red: f64, green: f64, blue: f64, alpha: f64 };
+    mtlSend1(void, CC, ratt0, mtlSel("setClearColor:"), CC{ .red = 0, .green = 0, .blue = 0, .alpha = 0 });
+    mtlSend1(void, u64, ratt0, mtlSel("setLoadAction:"), @as(u64, 2));
+    const cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer"));
+    const enc = mtlSend1(MTLId, MTLId, cb, mtlSel("renderCommandEncoderWithDescriptor:"), rpd);
+    mtlSend1(void, MTLId, enc, mtlSel("setRenderPipelineState:"), mtl_pipeTex);
+    mtlSend3(void, MTLId, u64, u64, enc, mtlSel("setVertexBuffer:offset:atIndex:"), vbuf, @as(u64, 0), @as(u64, 0));
+    mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), itex, @as(u64, 0));
+    mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentSamplerState:atIndex:"), mtl_samp, @as(u64, 0));
+    mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, 6));
+    mtlSend(void, enc, mtlSel("endEncoding"));
+    mtlSend(void, cb, mtlSel("commit"));
+    mtlSend(void, cb, mtlSel("waitUntilCompleted"));
+    const npix = @as(usize, f.w) * @as(usize, f.h);
+    const buf = std.heap.page_allocator.alloc(u8, npix * 4) catch @panic("canvas: OOM mtl readback");
+    defer std.heap.page_allocator.free(buf);
+    const breg = Region{ .origin = .{ .x = 0, .y = 0, .z = 0 }, .size = .{ .width = tw, .height = th, .depth = 1 } };
+    mtlSend4(void, [*]u8, u64, Region, u64, ftexo, mtlSel("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), buf.ptr, tw * 4, breg, @as(u64, 0));
+    var pi: usize = 0;
+    while (pi < npix) : (pi += 1) {
+        const bb = buf[pi * 4]; const gg = buf[pi * 4 + 1]; const rr = buf[pi * 4 + 2]; const aa = buf[pi * 4 + 3];
+        if (aa == 0) continue;
+        const px = @as(i32, @intCast(pi % @as(usize, f.w)));
+        const py = @as(i32, @intCast(pi / @as(usize, f.w)));
+        const cc = clipCov(f, @as(f32, @floatFromInt(px)) + 0.5, @as(f32, @floatFromInt(py)) + 0.5);
+        if (cc <= 0.0) continue;
+        const fa = (@as(f32, @floatFromInt(aa)) / 255.0) * cc;
+        if (fa <= 0.0) continue;
+        const ai: u32 = @intFromFloat(@round(fa * 255.0));
+        blendInto(&f.px[pi], rr, gg, bb, ai);
+    }
 }

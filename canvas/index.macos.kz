@@ -3843,6 +3843,47 @@ fn clipMaskRaster(d: *PathData, ctm: [6]f64, x0: f64, y0: f64, x1: f64, y1: f64,
 // already on the stack: rect parts untouched, path parts AND-ed into one
 // accumulated mask in the paths atlas. The mask persists until the
 // matching clip.pop — atlas slots are per-frame, clips are per-frame.
+// ---- clip-mask trace (KORU_TRACE_CLIP) ---------------------------------
+// Same contract as the software surface: one JSONL line per path-clip push
+// with mask coverage stats, so iba/deam/hff's white framebuffer can be
+// attributed to an empty clip mask vs a lost fill.
+var g_clip_trace_mac: ?bool = null;
+fn clipTraceOnMac() bool {
+    if (g_clip_trace_mac) |t| return t;
+    const t = std.posix.getenv("KORU_TRACE_CLIP") != null;
+    g_clip_trace_mac = t;
+    return t;
+}
+
+fn traceClipMac(w: usize, h: usize, acc: []const u8) void {
+    var inside: usize = 0;
+    var edge: usize = 0;
+    var mid: usize = 0;
+    var x0: usize = w;
+    var y0: usize = h;
+    var x1: usize = 0;
+    var y1: usize = 0;
+    var y: usize = 0;
+    while (y < h) : (y += 1) {
+        var x: usize = 0;
+        while (x < w) : (x += 1) {
+            const v = acc[y * w + x];
+            if (v == 0) continue;
+            inside += 1;
+            if (v != 255) mid += 1;
+            if (x < x0) x0 = x;
+            if (y < y0) y0 = y;
+            if (x > x1) x1 = x;
+            if (y > y1) y1 = y;
+            const is_edge = x == 0 or y == 0 or x + 1 == w or y + 1 == h or
+                acc[y * w + (x - 1)] == 0 or acc[y * w + (x + 1)] == 0 or
+                acc[(y - 1) * w + x] == 0 or acc[(y + 1) * w + x] == 0;
+            if (is_edge) edge += 1;
+        }
+    }
+    std.debug.print("KORUTRACE {{\"surface\":\"macos\",\"kind\":\"clip.push.path\",\"w\":{d},\"h\":{d},\"inside\":{d},\"edge\":{d},\"mid\":{d},\"bbox\":[{d},{d},{d},{d}]}}\n", .{ w, h, inside, edge, mid, x0, y0, x1, y1 });
+}
+
 ~pub tor draw.clip.push.path { f: *Frame<frame>, p: i64, evenodd: i64 }
 
 ~proc draw.clip.push.path|zig {
@@ -3911,6 +3952,7 @@ fn clipMaskRaster(d: *PathData, ctm: [6]f64, x0: f64, y0: f64, x1: f64, y1: f64,
         first = false;
     }
 
+    if (clipTraceOnMac()) traceClipMac(w, h, acc);
     // Pack the combined mask as premultiplied-white BGRA (shader reads .a).
     const px = std.heap.page_allocator.alloc(u8, w * h * 4) catch @panic("metal: OOM in clip mask");
     var j: usize = 0;
