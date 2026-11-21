@@ -3911,22 +3911,36 @@ fn traceClipMac(w: usize, h: usize, acc: []const u8) void {
     }
     if (minx == std.math.inf(f64)) @panic("metal: draw.clip.push.path with an empty path");
     const pad = 2.0;
-    const x0 = @floor(minx - pad);
-    const y0 = @floor(miny - pad);
-    const x1 = @ceil(maxx + pad);
-    const y1 = @ceil(maxy + pad);
-    const w: usize = @intFromFloat(x1 - x0);
-    const h: usize = @intFromFloat(y1 - y0);
-    if (w == 0 or h == 0 or w > atlas_max or h > atlas_max)
-        @panic("metal: draw.clip.push.path mask doesn't fit the path atlas");
+    var x0 = @floor(minx - pad);
+    var y0 = @floor(miny - pad);
+    var x1 = @ceil(maxx + pad);
+    var y1 = @ceil(maxy + pad);
+    // Coverage outside the surface viewport is never sampled — clamp the
+    // raster window to it instead of overflowing the atlas on giant clips
+    // (car_widgets backdrop). Empty intersection means every clip's bounds
+    // miss the viewport: coverage is zero everywhere, carried by a 1x1.
+    var w: usize = 1;
+    var h: usize = 1;
+    var empty_mask = true;
+    if (x1 > 0 and y1 > 0 and x0 < @as(f64, f.vp_w) and y0 < @as(f64, f.vp_h)) {
+        x0 = @max(x0, 0.0);
+        y0 = @max(y0, 0.0);
+        x1 = @min(x1, @as(f64, f.vp_w));
+        y1 = @min(y1, @as(f64, f.vp_h));
+        w = @intFromFloat(x1 - x0);
+        h = @intFromFloat(y1 - y0);
+        empty_mask = false;
+        if (w > atlas_max or h > atlas_max)
+            @panic("metal: draw.clip.push.path mask doesn't fit the path atlas");
+    }
 
     // AND coverage: alpha product across every active path clip + new.
     var acc = std.heap.page_allocator.alloc(u8, w * h) catch @panic("metal: OOM in clip mask");
     defer std.heap.page_allocator.free(acc);
-    @memset(acc, 255);
+    @memset(acc, if (empty_mask) @as(u8, 0) else 255);
     var first = true;
     i = 0;
-    while (i <= f.clip_depth) : (i += 1) {
+    while (!empty_mask and i <= f.clip_depth) : (i += 1) {
         const is_new = i == f.clip_depth;
         if (!is_new) {
             const e = &f.clip_path[i];
