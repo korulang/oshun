@@ -2412,6 +2412,7 @@ fn overlayOrigin(width: f64, height: f64) NSPoint {
         var __f = $mod.Frame{ .encoder = enc, .cmd = buf, .target = tex, .scene_tex = &win.scene_tex, .captured = false, .device = win.device, .pso = win.pso, .pso_rect = win.pso_rect, .pso_inst = win.pso_inst, .pso_tri = win.pso_tri, .vp_w = win.vp_w, .vp_h = win.vp_h, .insts = &win.insts, .flushed = &win.flushed, .clip_stack = undefined, .clip_depth = 0, .text = &win.text, .images = &win.images, .paths_img = &win.path_img, .time = @floatCast($mod.CACurrentMediaTime()) };
         win.text.beginFrame();
         win.images.beginFrame();
+        win.path_img.beginFrame();
         frame(&__f);
 
         $mod.instFlush(&__f);
