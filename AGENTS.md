@@ -51,11 +51,13 @@ AX/Input-Monitoring for the host terminal.
 - `hotkey.watch { key, mods }` + `unwatch` + `action` (synthetic) —
   Carbon RegisterEventHotKey, no AX grant; `HostEvent.hotkey` on the
   shared ring; both `host.run` and `frames` dispatch `! hotkey`.
-- `mic.start/stop/level/read/dump` — VPIO (auou/vpio), BOTH elements
-  enabled + BOTH edges formatted (paired unit; Initialize rejects
-  half-open -10875), 16k f32 mono negotiated+readback, render callback
-  on output elem pulls bus-1 via AudioUnitRender, 30s f32 ring. err =
-  OSStatus*100+step. `mic.dump` writes f32le — the zeros oracle.
+- `mic.start/stop/hold/resume/level/read/dump/render-error` — input-only
+  AUHAL (auou/ahal) on the default input device: input bus enabled, output
+  bus disabled (no voice session / no ducking), native-rate f32 mono captured
+  through SetInputCallback + AudioUnitRender, resampled to 16k f32le by
+  AudioConverter in read/dump. hold/resume return OSStatus; read carries
+  `refused i32` for conversion/render failure. `mic.dump` writes f32le —
+  the zeros oracle.
 - `paste.text`/`paste.read` — NSPasteboard + CGEventPost Cmd+V;
   pasteboard verified; keystroke needs AX grant, silent when denied.
 - `drain_paused` in host — nested pump (frames inside a host.run arm)

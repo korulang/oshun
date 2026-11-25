@@ -25,6 +25,7 @@
     exe.linkFramework("UserNotifications");
     exe.linkFramework("Carbon");
     exe.linkFramework("AudioToolbox");
+    exe.linkFramework("CoreAudio");
     exe.linkFramework("CoreGraphics");
 }
 
@@ -1070,14 +1071,12 @@ pub const Hotkey = struct { slot: usize };
 }
 
 // ============================================================================
-// Mic capture — VoiceProcessingIO AudioUnit (built-in AEC/voice isolation),
-// plain C render callback, no blocks, no Swift. The unit negotiates 16kHz
-// float32 mono on the input element's output edge — whistle's exact sample
-// contract — and fails loudly at start if the device refuses it (never a
-// silently-wrong-rate stream). Captured samples ride one ring the caller
-// drains via mic.read; mic.level is the RMS of the recent tail, which is
-// the honest source for a live waveform — the surface draws real energy,
-// never a synthesized wave.
+// Mic capture — input-only AUHAL on the default input device. No output
+// element, no VoiceProcessingIO pair: the process never becomes a voice
+// session, so other audio is not ducked. AUHAL delivers the device's native
+// rate as float32 mono (its client edge can channel/format-convert but not
+// sample-rate-convert arbitrarily); mic.read/dump resample the drained slice
+// to whistle's 16kHz contract with AudioToolbox's AudioConverter.
 // ============================================================================
 
 const ACD = extern struct { ctype: u32, subtype: u32, mfr: u32, flags: u32, flags_mask: u32 };
@@ -1088,6 +1087,8 @@ const ASBD = extern struct {
 const AudioBuf = extern struct { chans: u32, bytes: u32, data: ?*anyopaque };
 const AudioBufList = extern struct { count: u32, bufs: [1]AudioBuf };
 const RenderCB = extern struct { proc: *const anyopaque, refcon: ?*anyopaque };
+const AudioObjectPropertyAddress = extern struct { selector: u32, scope: u32, element: u32 };
+const ConverterInputProc = *const fn (conv: Id, packets: *u32, data: ?*AudioBufList, desc: ?*?*anyopaque, user: ?*anyopaque) callconv(.c) i32;
 
 extern fn AudioComponentFindNext(comp: Id, desc: *const ACD) Id;
 extern fn AudioComponentInstanceNew(comp: Id, out: *Id) i32;
@@ -1099,14 +1100,22 @@ extern fn AudioOutputUnitStart(u: Id) i32;
 extern fn AudioOutputUnitStop(u: Id) i32;
 extern fn AudioComponentInstanceDispose(u: Id) i32;
 extern fn AudioUnitRender(u: Id, flags: *u32, ts: ?*const anyopaque, bus: u32, frames: u32, data: ?*AudioBufList) i32;
+extern fn AudioObjectGetPropertyData(id: u32, addr: *const AudioObjectPropertyAddress, qual_size: u32, qual: ?*const anyopaque, data_size: *u32, data: ?*anyopaque) i32;
+extern fn AudioConverterNew(src: *const ASBD, dst: *const ASBD, out: *Id) i32;
+extern fn AudioConverterDispose(conv: Id) i32;
+extern fn AudioConverterSetProperty(conv: Id, prop: u32, size: u32, data: ?*const anyopaque) i32;
+extern fn AudioConverterFillComplexBuffer(conv: Id, input_proc: ConverterInputProc, user: ?*anyopaque, out_packets: *u32, out_data: ?*AudioBufList, packet_desc: ?*anyopaque) i32;
 
-const MIC_RING_CAP: usize = 16000 * 30; // 30s of f32 mono
+// Enough for 31s at 48kHz — the ring holds native-rate input, not the
+// resampled 16kHz output. At 44.1kHz that is a little over 31s.
+const MIC_RING_CAP: usize = 48000 * 31;
 var mic_ring: [MIC_RING_CAP]f32 = undefined;
 var mic_head: usize = 0; // read pos
 var mic_tail: usize = 0; // write pos
-var mic_rate: f64 = 0;
+var mic_rate: f64 = 0; // native input rate; output is always resampled to 16k
+var mic_render_err: i32 = 0;
 
-// SPSC ring: writer is CoreAudio's real-time thread (micRenderCb), readers
+// SPSC ring: writer is CoreAudio's real-time thread (micInputCb), readers
 // are mic.read/level/dump on the main thread. head/tail MUST be atomic — a
 // torn update stalls the meter while audio flows and serves stale samples
 // on drain. Tail is release-stored AFTER the samples so readers never see
@@ -1134,93 +1143,223 @@ fn micAvail() usize {
     return if (tail >= head) tail - head else MIC_RING_CAP - head + tail;
 }
 
+// Copy without committing the read head. Conversion reports how much input
+// it actually consumed, and micCommitNative advances exactly that far — a
+// capped read leaves the unconsumed tail in the ring instead of dropping it.
+fn micCopyNative(dst: []f32) usize {
+    const n = @min(dst.len, micAvail());
+    var head = @atomicLoad(usize, &mic_head, .acquire);
+    for (0..n) |i| {
+        dst[i] = mic_ring[head];
+        head = (head + 1) % MIC_RING_CAP;
+    }
+    return n;
+}
+
+fn micCommitNative(n: usize) void {
+    if (n == 0) return;
+    var head = @atomicLoad(usize, &mic_head, .acquire);
+    head = (head + n) % MIC_RING_CAP;
+    @atomicStore(usize, &mic_head, head, .release);
+}
+
 var mic_unit: Id = null;
 var mic_pull_buf: [4096 * 4]u8 = undefined;
 
-// Pull-model capture: SetInputCallback is notification-only — nothing
-// renders means nothing pulls input through. The render callback sits on
-// the output element, calls AudioUnitRender on bus 1 to pull the captured
-// samples into the ring, and writes silence to the speakers (the output
-// half runs only to keep the VPIO pair alive).
-fn micRenderCb(_: ?*anyopaque, flags: *u32, ts: ?*const anyopaque, _: u32, frames: u32, data: ?*AudioBufList) callconv(.c) i32 {
+// Input callback: AUHAL notifies that input is available with ioData=null;
+// the host must pull bus 1 with AudioUnitRender. There is deliberately no
+// output render callback and no speaker write — output IO is disabled.
+fn micInputCb(_: ?*anyopaque, flags: *u32, ts: ?*const anyopaque, _: u32, frames: u32, _: ?*AudioBufList) callconv(.c) i32 {
     var list = AudioBufList{ .count = 1, .bufs = .{.{ .chans = 1, .bytes = @min(frames * 4, mic_pull_buf.len), .data = @ptrCast(&mic_pull_buf) }} };
-    _ = AudioUnitRender(mic_unit, flags, ts, 1, frames, &list);
+    const st = AudioUnitRender(mic_unit, flags, ts, 1, frames, &list);
+    if (st != 0) {
+        @atomicStore(i32, &mic_render_err, st, .release);
+        return 0;
+    }
     const p: [*]const f32 = @ptrCast(@alignCast(@as(?*anyopaque, @ptrCast(&mic_pull_buf))));
     micRingWrite(p, @min(@as(usize, frames), list.bufs[0].bytes / 4));
-    if (data) |d| {
-        // AudioBufferList declares mBuffers[1] but carries `count` — walk it
-        // as a many-item pointer and silence every buffer.
-        const bs: [*]AudioBuf = @ptrCast(&d.bufs);
-        for (0..d.count) |bi| {
-            const b = bs[bi];
-            if (b.data) |ptr| @memset(@as([*]u8, @ptrCast(ptr))[0..b.bytes], 0);
-        }
-    }
     return 0;
 }
 
 pub const Mic = struct { unit: Id };
 
+fn micPcm(rate: f64) ASBD {
+    return .{ .rate = rate, .fmt = 0x6C70636D, .flags = 5, .bpp = 4, .fpp = 1, .bpf = 4, .chans = 1, .bits = 32, .reserved = 0 };
+}
+
+// AudioConverter input state. mic.read/dump run on the main thread and own
+// this state for the duration of one conversion; the realtime callback never
+// touches it.
+var mic_conv_src: [*]const f32 = undefined;
+var mic_conv_len: usize = 0;
+var mic_conv_pos: usize = 0;
+
+fn micConverterInput(_: Id, packets: *u32, data: ?*AudioBufList, _: ?*?*anyopaque, _: ?*anyopaque) callconv(.c) i32 {
+    const remaining = mic_conv_len - mic_conv_pos;
+    if (remaining == 0) {
+        packets.* = 0;
+        return 0;
+    }
+    if (data) |d| {
+        d.count = 1;
+        d.bufs[0] = .{
+            .chans = 1,
+            .bytes = @intCast(remaining * 4),
+            .data = @ptrCast(@constCast(mic_conv_src + mic_conv_pos)),
+        };
+    }
+    packets.* = @intCast(remaining);
+    mic_conv_pos = mic_conv_len;
+    return 0;
+}
+
+// Convert one drained native-rate slice to exact-length 16kHz f32le bytes.
+// The converter is created per drained slice: dictation drains after hold,
+// so this is offline work, and a fresh converter cannot leak edge state from
+// the previous dictation. Returns null and sets err_out on refusal.
+fn micConvert16k(input: []f32, max_out: usize, err_out: *i32) ?[]u8 {
+    err_out.* = 0;
+    if (input.len == 0 or max_out == 0) return null;
+    if (mic_rate == 16000) {
+        const out = koru_allocator().alloc(u8, input.len * 4) catch @panic("host: OOM");
+        for (input, 0..) |v, i| std.mem.writeInt(u32, out[i * 4 ..][0..4], @as(u32, @bitCast(v)), .little);
+        mic_conv_pos = input.len;
+        return out;
+    }
+
+    var src = micPcm(mic_rate);
+    var dst = micPcm(16000);
+    var conv: Id = null;
+    var st = AudioConverterNew(&src, &dst, &conv);
+    if (st != 0 or conv == null) {
+        err_out.* = if (st != 0) st else -910;
+        return null;
+    }
+    defer _ = AudioConverterDispose(conv);
+
+    var prime: u32 = 1; // kConverterPrimeMethod_Normal — finite drained slice, not a live stream edge
+    st = AudioConverterSetProperty(conv, 0x70726D6D, 4, &prime); // 'prmm'
+    if (st != 0) {
+        err_out.* = st;
+        return null;
+    }
+    var quality: u32 = 0x7F; // kAudioConverterQuality_Max
+    st = AudioConverterSetProperty(conv, 0x73726371, 4, &quality); // 'srcq'
+    if (st != 0) {
+        err_out.* = st;
+        return null;
+    }
+
+    mic_conv_src = input.ptr;
+    mic_conv_len = input.len;
+    mic_conv_pos = 0;
+
+    const tmp = std.heap.page_allocator.alloc(u8, max_out * 4) catch @panic("host: OOM");
+    defer std.heap.page_allocator.free(tmp);
+    var out_list = AudioBufList{ .count = 1, .bufs = .{.{ .chans = 1, .bytes = @intCast(tmp.len), .data = @ptrCast(tmp.ptr) }} };
+    var produced: u32 = @intCast(max_out);
+    st = AudioConverterFillComplexBuffer(conv, micConverterInput, null, &produced, &out_list, null);
+    if (st != 0) {
+        err_out.* = st;
+        return null;
+    }
+    const bytes: usize = produced * 4;
+    const out = koru_allocator().alloc(u8, bytes) catch @panic("host: OOM");
+    @memcpy(out, tmp[0..bytes]);
+    return out;
+}
+
+fn micMaxInputForOutput(max_out: usize) usize {
+    if (mic_rate <= 0) return max_out;
+    const n: usize = @intFromFloat(@ceil(@as(f64, @floatFromInt(max_out)) * mic_rate / 16000.0));
+    return n + 64;
+}
+
+fn micDrainResampled(max: i64, err_out: *i32) ?[]u8 {
+    err_out.* = 0;
+    const max_out: usize = @intCast(@max(0, max));
+    if (max_out == 0) return null;
+    const input_cap = micMaxInputForOutput(max_out);
+    const input = std.heap.page_allocator.alloc(f32, input_cap) catch @panic("host: OOM");
+    defer std.heap.page_allocator.free(input);
+    const copied = micCopyNative(input);
+    if (copied == 0) return null;
+    const out = micConvert16k(input[0..copied], max_out, err_out);
+    micCommitNative(mic_conv_pos);
+    return out;
+}
+
 // Start capture on the default input — mints the live token.
 // | err = OSStatus*100 + step (OSStatus is already negative; the last two
-// digits name the failing call) — 2=InstanceNew, 3=EnableIO-in, 4/5=
-// StreamFormat set (capture/render edge), 6=StreamFormat get, 7=
-// SetInputCallback, 8=Initialize, 9=Start; -1 no comp, -2 fmt mismatch.
+// digits name the failing call): 2=InstanceNew, 3=EnableIO-input,
+// 4=DisableIO-output, 5=default-input query, 6=CurrentDevice,
+// 7=hardware-format get, 8=StreamFormat set, 9=StreamFormat get,
+// 10=SetInputCallback, 11=Initialize, 12=Start; -1 no component,
+// -2 format mismatch, -3 no default input device.
 ~pub tor mic.start {}
 | live *Mic<live!>
 | err i32
 
 ~proc mic.start|zig {
-    var desc = ACD{ .ctype = 0x61756F75, .subtype = 0x7670696F, .mfr = 0x6170706C, .flags = 0, .flags_mask = 0 };
+    var desc = ACD{ .ctype = 0x61756F75, .subtype = 0x6168616C, .mfr = 0x6170706C, .flags = 0, .flags_mask = 0 }; // auou/ahal/appl
     const comp = AudioComponentFindNext(null, &desc);
     if (comp == null) return .{ .err = -1 };
     var unit: Id = null;
     var st = AudioComponentInstanceNew(comp, &unit);
     if (st != 0) return .{ .err = st * 100 + 2 };
+    var keep_unit = false;
+    var initialized = false;
+    defer if (!keep_unit and unit != null) {
+        if (initialized) _ = AudioUnitUninitialize(unit);
+        _ = AudioComponentInstanceDispose(unit);
+    };
+
     var one: u32 = 1;
-    st = AudioUnitSetProperty(unit, 2003, 1, 1, &one, 4); // EnableIO on input elem
+    var zero: u32 = 0;
+    st = AudioUnitSetProperty(unit, 2003, 1, 1, &one, 4); // EnableIO: input scope, bus 1
     if (st != 0) return .{ .err = st * 100 + 3 };
-    // VPIO is a paired unit: the output element stays ENABLED (its AEC
-    // subtracts what the Mac plays; Initialize rejects a half-open pair
-    // with InvalidElement, -10875) and BOTH edges carry a stream format —
-    // output-of-input-bus (scope 2 elem 1, delivered capture) and
-    // input-of-output-bus (scope 1 elem 0, the render edge, silent here).
-    var want = ASBD{ .rate = 16000, .fmt = 0x6C70636D, .flags = 5, .bpp = 4, .fpp = 1, .bpf = 4, .chans = 1, .bits = 32, .reserved = 0 };
-    st = AudioUnitSetProperty(unit, 8, 2, 1, &want, @sizeOf(ASBD));
+    st = AudioUnitSetProperty(unit, 2003, 2, 0, &zero, 4); // EnableIO: output scope, bus 0 OFF
     if (st != 0) return .{ .err = st * 100 + 4 };
-    st = AudioUnitSetProperty(unit, 8, 1, 0, &want, @sizeOf(ASBD));
+
+    var device: u32 = 0;
+    var device_size: u32 = 4;
+    const dev_addr = AudioObjectPropertyAddress{ .selector = 0x64496E20, .scope = 0x676C6F62, .element = 0 }; // 'dIn '/'glob'
+    st = AudioObjectGetPropertyData(1, &dev_addr, 0, null, &device_size, &device);
     if (st != 0) return .{ .err = st * 100 + 5 };
-    var got = std.mem.zeroes(ASBD);
-    var got_sz: u32 = @sizeOf(ASBD);
-    st = AudioUnitGetProperty(unit, 8, 2, 1, &got, &got_sz);
+    if (device == 0) return .{ .err = -3 };
+    st = AudioUnitSetProperty(unit, 2000, 0, 0, &device, 4); // CurrentDevice
     if (st != 0) return .{ .err = st * 100 + 6 };
-    if (got.rate != 16000 or got.fmt != 0x6C70636D or (got.flags & 1) == 0) return .{ .err = -2 };
-    mic_rate = got.rate;
-    var cb = RenderCB{ .proc = @ptrCast(&micRenderCb), .refcon = null };
-    st = AudioUnitSetProperty(unit, 23, 0, 0, &cb, @sizeOf(RenderCB)); // SetRenderCallback
+
+    var hw = std.mem.zeroes(ASBD);
+    var hw_size: u32 = @sizeOf(ASBD);
+    st = AudioUnitGetProperty(unit, 8, 1, 1, &hw, &hw_size); // device-side input format
     if (st != 0) return .{ .err = st * 100 + 7 };
-    // VPIO ducks other apps' audio by default (call-session behavior). The
-    // macOS 14+ OtherAudioDuckingConfiguration takes it to Min with advanced
-    // ducking off — there is no literal "off" short of BypassVoiceProcessing
-    // (2100), which would also kill AEC/AGC.
-    const DuckCfg = extern struct { en: u8, level: u32 };
-    var duck = DuckCfg{ .en = 0, .level = 10 };
-    st = AudioUnitSetProperty(unit, 2108, 0, 0, &duck, @sizeOf(DuckCfg));
-    if (st != 0) return .{ .err = st * 100 + 10 };
-    // Ducking persists at Min — macOS treats VPIO activation as a voice
-    // session regardless. BypassVoiceProcessing (2100) drops the whole
-    // voice chain: AEC, AGC, NS, and ducking. Cost: speaker audio now
-    // reaches the mic raw — music bleeds into transcripts.
-    var bypass: u32 = 1;
-    st = AudioUnitSetProperty(unit, 2100, 0, 0, &bypass, 4);
-    if (st != 0) return .{ .err = st * 100 + 11 };
-    st = AudioUnitInitialize(unit);
+    var want = micPcm(hw.rate);
+    st = AudioUnitSetProperty(unit, 8, 2, 1, &want, @sizeOf(ASBD)); // client edge of input bus
     if (st != 0) return .{ .err = st * 100 + 8 };
-    st = AudioOutputUnitStart(unit);
+    var got = std.mem.zeroes(ASBD);
+    var got_size: u32 = @sizeOf(ASBD);
+    st = AudioUnitGetProperty(unit, 8, 2, 1, &got, &got_size);
     if (st != 0) return .{ .err = st * 100 + 9 };
+    if (got.rate != hw.rate or got.fmt != 0x6C70636D or (got.flags & 1) == 0 or got.chans != 1) return .{ .err = -2 };
+    mic_rate = got.rate;
+
+    var cb = RenderCB{ .proc = @ptrCast(&micInputCb), .refcon = null };
+    st = AudioUnitSetProperty(unit, 2005, 0, 0, &cb, @sizeOf(RenderCB)); // SetInputCallback
+    if (st != 0) return .{ .err = st * 100 + 10 };
+
+    @atomicStore(usize, &mic_head, 0, .release);
+    @atomicStore(usize, &mic_tail, 0, .release);
+    @atomicStore(i32, &mic_render_err, 0, .release);
+    st = AudioUnitInitialize(unit);
+    if (st != 0) return .{ .err = st * 100 + 11 };
+    initialized = true;
+    st = AudioOutputUnitStart(unit);
+    if (st != 0) return .{ .err = st * 100 + 12 };
     mic_unit = unit;
     const m = std.heap.page_allocator.create(Mic) catch @panic("host: OOM");
     m.* = .{ .unit = unit };
+    keep_unit = true;
     return .{ .live = m };
 }
 
@@ -1230,24 +1369,34 @@ pub const Mic = struct { unit: Id };
     _ = AudioOutputUnitStop(mic.unit);
     _ = AudioUnitUninitialize(mic.unit);
     _ = AudioComponentInstanceDispose(mic.unit);
+    if (mic_unit == mic.unit) mic_unit = null;
+    mic_rate = 0;
     std.heap.page_allocator.destroy(mic);
 }
 
-// Pause/resume capture without disposing — the unit stops feeding the
-// ring (mic indicator releases) but the Mic token stays live, so the
-// hold→resume cycle costs a restart, not a re-init. Dictation's
-// press→resume / release→hold pair keeps the mic closed while idle.
-~pub tor mic.hold { mic: *Mic<live> }
+// Pause/resume capture without disposing. The OSStatus is returned instead
+// of being swallowed: zero means the unit is feeding the ring again.
+~pub tor mic.hold { mic: *Mic<live> } -> i32
 ~proc mic.hold|zig {
-    _ = AudioOutputUnitStop(mic.unit);
+    return AudioOutputUnitStop(mic.unit);
 }
 
-~pub tor mic.resume { mic: *Mic<live> }
+~pub tor mic.resume { mic: *Mic<live> } -> i32
 ~proc mic.resume|zig {
-    _ = AudioOutputUnitStart(mic.unit);
+    return AudioOutputUnitStart(mic.unit);
+}
+
+// The last asynchronous AudioUnitRender refusal, or zero. Realtime callbacks
+// cannot throw into Koru, so this is the honest error surface for capture
+// failing after start/resume.
+~pub tor mic.render-error { mic: *Mic<live> } -> i32
+~proc mic.render-error|zig {
+    _ = mic;
+    return @atomicLoad(i32, &mic_render_err, .acquire);
 }
 
 // RMS energy of the most recent ring samples — the live-waveform feed.
+// The ring is native-rate; RMS is rate-independent enough for a level meter.
 ~pub tor mic.level { mic: *Mic<live>, window: i64 } -> f64
 
 ~proc mic.level|zig {
@@ -1267,28 +1416,24 @@ pub const Mic = struct { unit: Id };
     return if (count > 0) @sqrt(acc / count) else 0.0;
 }
 
-// Drain up to `max` ring samples as little-endian f32 bytes — feeds
-// needle stream.process directly.
+// Drain up to `max` output samples as 16kHz little-endian f32 bytes — feeds
+// needle stream.process/transcribe directly. The ring stores native-rate
+// input; this drain performs the rate conversion and commits only the input
+// frames the converter actually consumed.
 ~pub tor mic.read { mic: *Mic<live>, max: i64 }
 | ok string<std/io:allocated!>
 | empty
+| refused i32
 
 ~proc mic.read|zig {
     _ = mic;
-    const cap: usize = @intCast(@max(0, max));
-    var n: usize = 0;
-    const avail = micAvail();
-    n = @min(cap, avail);
-    if (n == 0) return .{ .empty = .{} };
-    const out = koru_allocator().alloc(u8, n * 4) catch @panic("host: OOM");
-    var head = @atomicLoad(usize, &mic_head, .acquire);
-    for (0..n) |i| {
-        const s = mic_ring[head];
-        head = (head + 1) % MIC_RING_CAP;
-        std.mem.writeInt(u32, out[i * 4 ..][0..4], @as(u32, @bitCast(s)), .little);
+    var conv_err: i32 = 0;
+    if (micDrainResampled(max, &conv_err)) |out| {
+        if (out.len == 0) return .{ .empty = .{} };
+        return .{ .ok = out };
     }
-    @atomicStore(usize, &mic_head, head, .release);
-    return .{ .ok = out };
+    if (conv_err != 0) return .{ .refused = conv_err };
+    return .{ .empty = .{} };
 }
 
 // ============================================================================
@@ -1362,31 +1507,23 @@ fn pasteTextProc(text: []const u8) ?[]const u8 {
     return .{ .ok = duped };
 }
 
-// Forensics: write up to `max` drained samples to `path` as f32le — the
-// "is it zeros?" oracle without a WAV round-trip.
+// Forensics: write up to `max` drained output samples to `path` as 16kHz
+// f32le — the "is it zeros?" oracle without a WAV round-trip.
 ~pub tor mic.dump { mic: *Mic<live>, path: string<*>, max: i64 }
 | ok
 | err string
 
 ~proc mic.dump|zig {
     _ = mic;
-    const cap: usize = @intCast(@max(0, max));
-    const avail = micAvail();
-    const n = @min(cap, avail);
+    var conv_err: i32 = 0;
+    const out = micDrainResampled(max, &conv_err) orelse {
+        if (conv_err != 0) return .{ .err = "host: mic resample failed" };
+        return .{ .ok = .{} };
+    };
+    defer koru_allocator().free(out);
     var f = std.fs.cwd().createFile(path, .{}) catch return .{ .err = "host: dump file create failed" };
     defer f.close();
-    var buf: [65536]u8 = undefined;
-    var wrote: usize = 0;
-    while (wrote < n) {
-        const chunk = @min(n - wrote, buf.len / 4);
-        for (0..chunk) |i| {
-            const s = mic_ring[mic_head];
-            mic_head = (mic_head + 1) % MIC_RING_CAP;
-            std.mem.writeInt(u32, buf[i * 4 ..][0..4], @as(u32, @bitCast(s)), .little);
-        }
-        _ = f.write(buf[0 .. chunk * 4]) catch return .{ .err = "host: dump write failed" };
-        wrote += chunk;
-    }
+    _ = f.write(out) catch return .{ .err = "host: dump write failed" };
     return .{ .ok = .{} };
 }
 
