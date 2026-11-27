@@ -864,8 +864,8 @@ const HostArms = struct {
 };
 
 var host_arms: ?HostArms = null;
-var host_ticks: i32 = 0;
-var host_cap: i32 = 0;
+var host_ticks: i64 = 0;
+var host_cap: ?i64 = null;
 var host_app: Id = null;
 // Pump arbitration: a nested pump (frames running inside a host.run arm)
 // owns the drain while it runs — without this the host tick steals events
@@ -887,7 +887,7 @@ fn impHostTick(recv: Id, _s: SEL, timer: Id) callconv(.c) void {
         }
     }
     host_ticks += 1;
-    if (should_quit or host_ticks >= host_cap) {
+    if (should_quit or (host_cap != null and host_ticks >= host_cap.?)) {
         send(void, timer, sel("invalidate"));
         if (host_app) |app| {
             send1(void, Id, app, sel("stop:"), @as(Id, null));
@@ -929,6 +929,8 @@ fn ensureHostTickTarget() ?Id {
     return t;
 }
 
+// `count` is for probes. Null means no lifetime cap — persistent agents
+// end on quit/process death, never on a substituted integer ceiling.
 ~pub tor host.run { count: ?i32 }
 ! ?tray-action libs/host:TrayActionData
 ! ?menu-action libs/host:MenuActionData
@@ -937,7 +939,7 @@ fn ensureHostTickTarget() ?Id {
 | done
 
 ~proc host.run|zig {
-    const __cap = @as(?i32, count) orelse 2147483647;
+    const __cap: ?i64 = if (@as(?i32, count)) |c| @intCast(c) else null;
     const app = $mod.ensureApp();
     $mod.host_arms = .{ .tray = tray_action, .menu = menu_action, .hotkey = hotkey, .remote = remote_button };
     $mod.host_app = app;
