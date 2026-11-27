@@ -507,6 +507,33 @@ const msl_src: [:0]const u8 =
     \\        float fcov = 1.0 - smoothstep(-faa, faa, d);
     \\        return float4(col, i.color.a * fcov) * clip_cover;
     \\    }
+    \\    if (i.kind == 11.0) {
+    \\        // Bloom — bright-passed two-octave scatter of the captured scene.
+    \\        // Drawn through pso_inst_add (One/One) so the glow composites
+    \\        // ADDITIVELY onto the framebuffer — luminance-driven, compositional:
+    \\        // anything bright enough blooms, no per-object fake halos.
+    \\        // silk.x = bright-pass threshold, silk.y = wide kernel radius in
+    \\        // points, color.a = intensity.
+    \\        constexpr sampler bs(filter::linear, address::clamp_to_edge);
+    \\        float2 suv = in.world / fvp;
+    \\        float2 px = 1.0 / fvp;
+    \\        float spread = max(i.silk.y, 0.5);
+    \\        float3 acc = scene.sample(bs, suv).rgb;
+    \\        float wsum = 1.0;
+    \\        for (int k = 0; k < 8; k++) {
+    \\            float ang = float(k) * 2.399963;
+    \\            acc += scene.sample(bs, suv + float2(cos(ang), sin(ang)) * spread * 0.4 * px).rgb * 0.6;
+    \\            wsum += 0.6;
+    \\        }
+    \\        for (int k = 0; k < 8; k++) {
+    \\            float ang = float(k) * 2.399963 + 1.2;
+    \\            acc += scene.sample(bs, suv + float2(cos(ang), sin(ang)) * spread * px).rgb * 0.35;
+    \\            wsum += 0.35;
+    \\        }
+    \\        acc /= wsum;
+    \\        float3 bc = max(acc - float3(clamp(i.silk.x, 0.0, 1.0)), float3(0.0));
+    \\        return float4(bc * i.color.a, 0.0) * clip_cover;
+    \\    }
     \\    if (i.kind == 7.0) {
     \\        // Stroked quadratic Bézier — i.uv is P0.xy,P1.xy, i.silk.xy
     \\        // is P2.xy, border_width the full stroke width in points.
@@ -649,6 +676,7 @@ const inst_stroke: f32 = 7;
 const inst_gradient: f32 = 8;
 const inst_gradient_radial: f32 = 9;
 const inst_pathtex: f32 = 10;
+const inst_bloom: f32 = 11;
 // NOTE: the native arm (index.koru-native.kz) does not implement kinds 8/9 yet.
 // A native consumer calling draw.gradient refuses at compile, not silently.
 
@@ -1689,7 +1717,7 @@ fn drawLiveFrame(win: *Window, cb: *const fn (*Frame) void) void {
     const enc = send1(Id, Id, buf, sel("renderCommandEncoderWithDescriptor:"), desc);
     send1(void, Id, enc, sel("setRenderPipelineState:"), win.pso);
     win.flushed = 0;
-    var f = Frame{ .encoder = enc, .cmd = buf, .target = tex, .scene_tex = &win.scene_tex, .captured = false, .device = win.device, .pso = win.pso, .pso_rect = win.pso_rect, .pso_inst = win.pso_inst, .pso_tri = win.pso_tri, .vp_w = win.vp_w, .vp_h = win.vp_h, .insts = &win.insts, .flushed = &win.flushed, .clip_stack = undefined, .clip_depth = 0, .text = &win.text, .images = &win.images, .paths_img = &win.path_img, .time = @floatCast(CACurrentMediaTime()) };
+    var f = Frame{ .encoder = enc, .cmd = buf, .target = tex, .scene_tex = &win.scene_tex, .captured = false, .device = win.device, .pso = win.pso, .pso_rect = win.pso_rect, .pso_inst = win.pso_inst, .pso_inst_add = win.pso_inst_add, .pso_tri = win.pso_tri, .vp_w = win.vp_w, .vp_h = win.vp_h, .insts = &win.insts, .flushed = &win.flushed, .clip_stack = undefined, .clip_depth = 0, .text = &win.text, .images = &win.images, .paths_img = &win.path_img, .time = @floatCast(CACurrentMediaTime()) };
     win.text.beginFrame();
     win.images.beginFrame();
     win.path_img.beginFrame();
@@ -1818,6 +1846,7 @@ pub const Window = struct {
     pso: Id,
     pso_rect: Id,
     pso_inst: Id,
+    pso_inst_add: Id,
     pso_tri: Id,
     vp_w: f32,
     vp_h: f32,
@@ -1856,6 +1885,7 @@ pub const Frame = struct {
     pso: Id,
     pso_rect: Id,
     pso_inst: Id,
+    pso_inst_add: Id,
     pso_tri: Id,
     vp_w: f32,
     vp_h: f32,
@@ -1888,11 +1918,12 @@ fn buildPipelines(device: Id) error{
     Pso,
     RectFns,
     RectPso,
+    InstAddPso,
     InstFns,
     InstPso,
     TriFns,
     TriPso,
-}!struct { pso: Id, pso_rect: Id, pso_inst: Id, pso_tri: Id } {
+}!struct { pso: Id, pso_rect: Id, pso_inst: Id, pso_inst_add: Id, pso_tri: Id } {
     const srcStr = cf.CFStringCreateWithCString(null, msl_src.ptr, cf.kCFStringEncodingUTF8);
     var shaderErr: Id = null;
     const lib = send3(Id, Id, Id, *Id, device, sel("newLibraryWithSource:options:error:"), @as(Id, @ptrCast(@constCast(srcStr))), @as(Id, null), &shaderErr);
@@ -1979,6 +2010,25 @@ fn buildPipelines(device: Id) error{
         return error.InstPso;
     }
 
+    // The additive twin of the inst pipeline — identical stages, blend
+    // factors One/One so kind-11 bloom quads composite additively.
+    const iapdesc = send(Id, cls("MTLRenderPipelineDescriptor"), sel("new"));
+    send1(void, Id, iapdesc, sel("setVertexFunction:"), ivfn);
+    send1(void, Id, iapdesc, sel("setFragmentFunction:"), iffn);
+    const iapatts = send(Id, iapdesc, sel("colorAttachments"));
+    const iapatt = send1(Id, u64, iapatts, sel("objectAtIndexedSubscript:"), 0);
+    send1(void, u64, iapatt, sel("setPixelFormat:"), 80);
+    send1(void, bool, iapatt, sel("setBlendingEnabled:"), true);
+    send1(void, u64, iapatt, sel("setSourceRGBBlendFactor:"), 1);
+    send1(void, u64, iapatt, sel("setDestinationRGBBlendFactor:"), 1);
+    send1(void, u64, iapatt, sel("setSourceAlphaBlendFactor:"), 1);
+    send1(void, u64, iapatt, sel("setDestinationAlphaBlendFactor:"), 1);
+    var iapsoErr: Id = null;
+    const pso_inst_add = send2(Id, Id, *Id, device, sel("newRenderPipelineStateWithDescriptor:error:"), iapdesc, &iapsoErr);
+    if (pso_inst_add == null) {
+        return error.InstAddPso;
+    }
+
     // Fourth pipeline: tessellated triangle soup — float2 vertex buffer,
     // solid color. Same blend as rect/inst.
     const tvname = cf.CFStringCreateWithCString(null, "tri_vertex", cf.kCFStringEncodingUTF8);
@@ -2005,7 +2055,7 @@ fn buildPipelines(device: Id) error{
         return error.TriPso;
     }
 
-    return .{ .pso = pso, .pso_rect = pso_rect, .pso_inst = pso_inst, .pso_tri = pso_tri };
+    return .{ .pso = pso, .pso_rect = pso_rect, .pso_inst = pso_inst, .pso_inst_add = pso_inst_add, .pso_tri = pso_tri };
 }
 
 ~pub tor window.open { width: i32, height: i32, title: string }
@@ -2147,6 +2197,7 @@ fn windowCore(wobj: Id, width: i32, height: i32) WcResult {
             error.TriFns => "metal: tri shader functions not found in library",
             error.TriPso => "metal: tri pipeline state creation failed",
             error.InstPso => "metal: inst pipeline state creation failed",
+            error.InstAddPso => "metal: additive inst pipeline state creation failed",
         } };
     };
 
@@ -2166,6 +2217,7 @@ fn windowCore(wobj: Id, width: i32, height: i32) WcResult {
         .pso = pipes.pso,
         .pso_rect = pipes.pso_rect,
         .pso_inst = pipes.pso_inst,
+        .pso_inst_add = pipes.pso_inst_add,
         .pso_tri = pipes.pso_tri,
         .vp_w = @floatFromInt(width),
         .vp_h = @floatFromInt(height),
@@ -2409,7 +2461,7 @@ fn overlayOrigin(width: f64, height: f64) NSPoint {
         $mod.send1(void, $mod.Id, enc, $mod.sel("setRenderPipelineState:"), win.pso);
 
         win.flushed = 0;
-        var __f = $mod.Frame{ .encoder = enc, .cmd = buf, .target = tex, .scene_tex = &win.scene_tex, .captured = false, .device = win.device, .pso = win.pso, .pso_rect = win.pso_rect, .pso_inst = win.pso_inst, .pso_tri = win.pso_tri, .vp_w = win.vp_w, .vp_h = win.vp_h, .insts = &win.insts, .flushed = &win.flushed, .clip_stack = undefined, .clip_depth = 0, .text = &win.text, .images = &win.images, .paths_img = &win.path_img, .time = @floatCast($mod.CACurrentMediaTime()) };
+        var __f = $mod.Frame{ .encoder = enc, .cmd = buf, .target = tex, .scene_tex = &win.scene_tex, .captured = false, .device = win.device, .pso = win.pso, .pso_rect = win.pso_rect, .pso_inst = win.pso_inst, .pso_inst_add = win.pso_inst_add, .pso_tri = win.pso_tri, .vp_w = win.vp_w, .vp_h = win.vp_h, .insts = &win.insts, .flushed = &win.flushed, .clip_stack = undefined, .clip_depth = 0, .text = &win.text, .images = &win.images, .paths_img = &win.path_img, .time = @floatCast($mod.CACurrentMediaTime()) };
         win.text.beginFrame();
         win.images.beginFrame();
         win.path_img.beginFrame();
@@ -2481,6 +2533,7 @@ pub const Surface = struct {
     pso: Id,
     pso_rect: Id,
     pso_inst: Id,
+    pso_inst_add: Id,
     pso_tri: Id,
     vp_w: f32,
     vp_h: f32,
@@ -2521,6 +2574,7 @@ pub const Surface = struct {
             error.TriFns => "metal: tri shader functions not found in library",
             error.TriPso => "metal: tri pipeline state creation failed",
             error.InstPso => "metal: inst pipeline state creation failed",
+            error.InstAddPso => "metal: additive inst pipeline state creation failed",
         } };
     };
 
@@ -2552,6 +2606,7 @@ pub const Surface = struct {
         .pso = pipes.pso,
         .pso_rect = pipes.pso_rect,
         .pso_inst = pipes.pso_inst,
+        .pso_inst_add = pipes.pso_inst_add,
         .pso_tri = pipes.pso_tri,
         .vp_w = @floatFromInt(width),
         .vp_h = @floatFromInt(height),
@@ -2601,7 +2656,7 @@ pub const Surface = struct {
     $mod.send1(void, $mod.Id, enc, $mod.sel("setRenderPipelineState:"), s.pso);
 
     s.flushed = 0;
-    var __f = $mod.Frame{ .encoder = enc, .cmd = buf, .target = s.tex, .scene_tex = &s.scene_tex, .captured = false, .device = s.device, .pso = s.pso, .pso_rect = s.pso_rect, .pso_inst = s.pso_inst, .pso_tri = s.pso_tri, .vp_w = s.vp_w, .vp_h = s.vp_h, .insts = &s.insts, .flushed = &s.flushed, .clip_stack = undefined, .clip_depth = 0, .text = &s.text, .images = &s.images, .paths_img = &s.path_img, .time = @floatCast($mod.CACurrentMediaTime()) };
+    var __f = $mod.Frame{ .encoder = enc, .cmd = buf, .target = s.tex, .scene_tex = &s.scene_tex, .captured = false, .device = s.device, .pso = s.pso, .pso_rect = s.pso_rect, .pso_inst = s.pso_inst, .pso_inst_add = s.pso_inst_add, .pso_tri = s.pso_tri, .vp_w = s.vp_w, .vp_h = s.vp_h, .insts = &s.insts, .flushed = &s.flushed, .clip_stack = undefined, .clip_depth = 0, .text = &s.text, .images = &s.images, .paths_img = &s.path_img, .time = @floatCast($mod.CACurrentMediaTime()) };
     s.text.beginFrame();
     s.images.beginFrame();
     s.path_img.beginFrame();
@@ -2945,6 +3000,82 @@ pub const Surface = struct {
         .clip_round = clipRound(f),
         .silk = .{ @floatCast(rough), @floatCast(edge), @floatCast(grain), @floatCast(milk) },
     });
+}
+
+// Bloom — end-of-frame luminance glow. Flushes pending instances, forces a
+// fresh scene capture (the glow must read EVERYTHING drawn so far, not a
+// stale mid-frame capture), then composites one full-viewport additive quad
+// whose fragment bright-passes and softens the captured scene. threshold is
+// the luminance floor below which nothing blooms; radius the halo spread in
+// points; intensity the gain. Additive — the glow adds light, never covers.
+~pub tor draw.bloom { f: *Frame<frame>, threshold: f64, radius: f64, intensity: f64 }
+
+~proc draw.bloom|zig {
+    instFlush(f);
+    send(void, f.encoder, sel("endEncoding"));
+    const tw = send(u64, f.target, sel("width"));
+    const th = send(u64, f.target, sel("height"));
+    var st = f.scene_tex.*;
+    if (st == null or send(u64, st, sel("width")) != tw or send(u64, st, sel("height")) != th) {
+        if (st != null) send(void, st, sel("release"));
+        const tdesc = send4(
+            Id, u64, u64, u64, bool,
+            cls("MTLTextureDescriptor"),
+            sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),
+            80,
+            tw, th, false,
+        );
+        send1(void, u64, tdesc, sel("setUsage:"), 1 | 2);
+        send1(void, u64, tdesc, sel("setStorageMode:"), 2);
+        st = send1(Id, Id, f.device, sel("newTextureWithDescriptor:"), tdesc);
+        if (st == null) @panic("metal: draw.bloom scene texture allocation failed");
+        f.scene_tex.* = st;
+    }
+    const blit = send(Id, f.cmd, sel("blitCommandEncoder"));
+    send2(void, Id, Id, blit, sel("copyFromTexture:toTexture:"), f.target, st);
+    send(void, blit, sel("endEncoding"));
+    const rdesc = send(Id, cls("MTLRenderPassDescriptor"), sel("renderPassDescriptor"));
+    const ratts = send(Id, rdesc, sel("colorAttachments"));
+    const ratt = send1(Id, u64, ratts, sel("objectAtIndexedSubscript:"), 0);
+    send1(void, Id, ratt, sel("setTexture:"), f.target);
+    send1(void, u64, ratt, sel("setLoadAction:"), 1);
+    send1(void, u64, ratt, sel("setStoreAction:"), 1);
+    f.encoder = send1(Id, Id, f.cmd, sel("renderCommandEncoderWithDescriptor:"), rdesc);
+    f.captured = true;
+    var inst = GpuInstance{
+        .rect = .{ 0.0, 0.0, f.vp_w, f.vp_h },
+        .color = .{ 1.0, 1.0, 1.0, @floatCast(intensity) },
+        .border_color = .{ 0, 0, 0, 0 },
+        .uv = .{ 0, 0, 0, 0 },
+        .clip = no_clip,
+        .radius = 0.0,
+        .border_width = 0.0,
+        .kind = inst_bloom,
+        .clip_round = 0.0,
+        .silk = .{ @floatCast(threshold), @floatCast(radius), 0.0, 0.0 },
+    };
+    const buf = send3(
+        Id, ?*const anyopaque, u64, u64,
+        f.device, sel("newBufferWithBytes:length:options:"),
+        &inst, @sizeOf(GpuInstance), 0,
+    );
+    if (buf == null) @panic("metal: bloom instance buffer allocation failed");
+    send(void, buf, sel("autorelease"));
+    send1(void, Id, f.encoder, sel("setRenderPipelineState:"), f.pso_inst_add);
+    send3(void, Id, u64, u64, f.encoder, sel("setVertexBuffer:offset:atIndex:"), buf, 0, 0);
+    const vp: [2]f32 = .{ f.vp_w, f.vp_h };
+    send3(void, *const [2]f32, u64, u64, f.encoder, sel("setVertexBytes:length:atIndex:"), &vp, 8, 1);
+    send3(void, Id, u64, u64, f.encoder, sel("setFragmentBuffer:offset:atIndex:"), buf, 0, 0);
+    send3(void, *const [2]f32, u64, u64, f.encoder, sel("setFragmentBytes:length:atIndex:"), &vp, 8, 1);
+    send3(void, *const f32, u64, u64, f.encoder, sel("setFragmentBytes:length:atIndex:"), &f.time, 4, 2);
+    send2(void, Id, u64, f.encoder, sel("setFragmentTexture:atIndex:"), f.text.atlas.texture, 0);
+    send2(void, Id, u64, f.encoder, sel("setFragmentTexture:atIndex:"), f.images.texture, 1);
+    send2(void, Id, u64, f.encoder, sel("setFragmentTexture:atIndex:"), st, 2);
+    send2(void, Id, u64, f.encoder, sel("setFragmentTexture:atIndex:"), f.paths_img.texture, 3);
+    send4(void, u64, u64, u64, u64, f.encoder, sel("drawPrimitives:vertexStart:vertexCount:instanceCount:"), 4, 0, 4, 1);
+    // The encoder now carries the additive pipeline — restore the alpha one
+    // so any post-bloom drawing batches correctly.
+    send1(void, Id, f.encoder, sel("setRenderPipelineState:"), f.pso_inst);
 }
 
 // The clip stack — every instance records the clip live when it is pushed,
