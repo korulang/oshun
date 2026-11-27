@@ -27,6 +27,7 @@
     exe.linkFramework("AudioToolbox");
     exe.linkFramework("CoreAudio");
     exe.linkFramework("CoreGraphics");
+    exe.linkFramework("ApplicationServices");
 }
 
 const std = @import("std");
@@ -50,6 +51,9 @@ pub extern fn CFStringGetCString(s: ?*const anyopaque, buf: [*]u8, max: isize, e
 pub extern var NSDefaultRunLoopMode: Id;
 pub extern var kCFRunLoopDefaultMode: Id;
 pub extern fn CFRunLoopRunInMode(mode: Id, seconds: f64, handled: bool) callconv(.c) i32;
+pub extern fn AXIsProcessTrusted() callconv(.c) bool;
+pub extern fn AXUIElementCreateSystemWide() callconv(.c) Id;
+pub extern fn AXUIElementCopyAttributeValue(element: Id, attribute: Id, value: *Id) callconv(.c) i32;
 
 // Service the run loop the manual pump starves. nextEventMatchingMask
 // only spins the run loop while it WAITS — our nil untilDate never
@@ -357,6 +361,110 @@ pub const Tray = struct {
     menu: ?Id,
     slot: usize,
 };
+
+// ============================================================================
+// Accessibility elements — the generic AX object surface. These verbs expose
+// macOS's semantic UI tree as host objects; they know nothing about dictation,
+// screenshots, OCR, or rewrite policy. Permission refusal and missing values
+// are distinct outcomes because silent empty context is indistinguishable
+// from a denied probe.
+// ============================================================================
+
+pub const AxElement = struct { ref: Id };
+
+fn cfStringFromSlice(text: []const u8) ?Id {
+    if (text.len >= 512) return null;
+    var buf: [512]u8 = undefined;
+    const z = cstr(text, &buf);
+    const s = cf.CFStringCreateWithCString(null, z, cf.kCFStringEncodingUTF8);
+    if (s == null) return null;
+    return @as(Id, @ptrCast(@constCast(s)));
+}
+
+fn dupCFString(value: Id) ?[]u8 {
+    const len = cf.CFStringGetLength(@as(cf.CFStringRef, @ptrCast(value)));
+    const max_len = cf.CFStringGetMaximumSizeForEncoding(len, cf.kCFStringEncodingUTF8) + 1;
+    const tmp = koru_allocator().alloc(u8, @intCast(max_len)) catch @panic("host: OOM");
+    defer koru_allocator().free(tmp);
+    if (!CFStringGetCString(value, tmp.ptr, @intCast(tmp.len), cf.kCFStringEncodingUTF8)) return null;
+    return koru_allocator().dupe(u8, std.mem.sliceTo(tmp, 0)) catch @panic("host: OOM");
+}
+
+fn axWrap(ref: Id) *AxElement {
+    const el = std.heap.page_allocator.create(AxElement) catch @panic("host: OOM allocating AxElement token");
+    el.* = .{ .ref = ref };
+    return el;
+}
+
+// The systemwide root. Creating it does not require AX trust; messaging it does.
+~pub tor ax.system {}
+| system *AxElement<system!>
+| err string
+
+~proc ax.system|zig {
+    // AX messaging needs the process's WindowServer connection. A bare CLI
+    // otherwise reports trusted yet every copy fails CannotComplete (-25204).
+    _ = ensureApp();
+    const ref = AXUIElementCreateSystemWide();
+    if (ref == null) return .{ .err = "host: AXUIElementCreateSystemWide failed" };
+    return .{ .system = axWrap(ref) };
+}
+
+// Copy the currently focused UI element. The caller owns the returned element.
+~pub tor ax.focused { system: *AxElement<system> }
+| element *AxElement<focused!>
+| denied
+| empty
+| err i32
+
+~proc ax.focused|zig {
+    if (!AXIsProcessTrusted()) return .{ .denied = .{} };
+    const attr = cfStringFromSlice("AXFocusedUIElement") orelse return .{ .err = -25200 };
+    defer cf.CFRelease(@ptrCast(attr));
+    var value: Id = null;
+    const status = AXUIElementCopyAttributeValue(system.ref, attr, &value);
+    if (status == -25211) return .{ .denied = .{} };
+    if (status == -25212) return .{ .empty = .{} };
+    if (status != 0) return .{ .err = status };
+    if (value == null) return .{ .empty = .{} };
+    return .{ .element = axWrap(value) };
+}
+
+// Read an arbitrary string-valued attribute by name. Attribute names are the
+// host API's names ("AXRole", "AXTitle", "AXValue", ...); this verb deliberately
+// does not bake a dictation-specific snapshot shape into the low-level surface.
+~pub tor ax.attr-string { element: *AxElement<system|focused>, name: string }
+| ok string<std/io:allocated!>
+| denied
+| unsupported
+| empty
+| wrong-type
+| err i32
+
+~proc ax.attr-string|zig {
+    if (!AXIsProcessTrusted()) return .{ .denied = .{} };
+    const attr = cfStringFromSlice(name) orelse return .{ .err = -25200 };
+    defer cf.CFRelease(@ptrCast(attr));
+    var value: Id = null;
+    const status = AXUIElementCopyAttributeValue(element.ref, attr, &value);
+    if (status == -25211) return .{ .denied = .{} };
+    if (status == -25205) return .{ .unsupported = .{} };
+    if (status == -25212) return .{ .empty = .{} };
+    if (status != 0) return .{ .err = status };
+    if (value == null) return .{ .empty = .{} };
+    defer cf.CFRelease(@ptrCast(value));
+    if (cf.CFGetTypeID(@ptrCast(value)) != cf.CFStringGetTypeID()) return .{ .wrong_type = .{} };
+    const duped = dupCFString(value) orelse return .{ .err = -1 };
+    return .{ .ok = duped };
+}
+
+// Release any AX element token. CFRelease balances the Create/Copy that made it.
+~pub tor ax.release { element: *AxElement<!system|!focused> }
+
+~proc ax.release|zig {
+    cf.CFRelease(@ptrCast(element.ref));
+    std.heap.page_allocator.destroy(element);
+}
 
 // ============================================================================
 // Tray lifecycle. `ready` — fresh from tray.new, items attachable,

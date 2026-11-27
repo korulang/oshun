@@ -60,6 +60,12 @@ AX/Input-Monitoring for the host terminal.
   the zeros oracle.
 - `paste.text`/`paste.read` — NSPasteboard + CGEventPost Cmd+V;
   pasteboard verified; keystroke needs AX grant, silent when denied.
+- `ax.system`/`ax.focused`/`ax.attr-string`/`ax.release` — generic
+  Accessibility element surface: systemwide root, focused-element copy,
+  arbitrary string attribute reads, explicit denied/unsupported/empty/
+  wrong-type/OSStatus outcomes. `ax.system` calls `ensureApp()` because
+  direct AX messaging needs the process WindowServer connection even
+  when TCC trust is already true.
 - `drain_paused` in host — nested pump (frames inside a host.run arm)
   owns the drain while it runs; set/cleared by `frames`.
 - `live_win`/`frame_cb` now cleared on window.close / frames exit —
