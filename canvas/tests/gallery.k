@@ -47,6 +47,10 @@ import libs/components/lens
 import libs/components/avatar
 import libs/components/reference_widgets
 import libs/math
+import aurora/comet
+import aurora/frame
+import aurora/prompt_box
+import aurora/card
 import libs/vt
 import app/omni_img
 import oshun
@@ -69,6 +73,7 @@ std/store:new(world) {
     mood: 0[i64], atork: -1[i64], rivesel: -1[i64],
     l0: -1[i64], l1: -1[i64],
     v0: -1[i64], v1: -1[i64], v2: -1[i64], v3: -1[i64],
+    aseg: 0[i64], anav: 0[i64],
 }
 std/store:new(fworld) {
     scroll: 0.0[f64],
@@ -82,6 +87,24 @@ std/store:new(fworld) {
 }
 std/store:new(wins) { w: 1000.0[f64], h: 620.0[f64] }
 std/store:new(hit, capacity: 128) { seq: i64, cl: i64, x: f64, y: f64, w: f64, h: f64 }
+
+// The aurora composition's engine state — consumer-owned per the corpus
+// contract; the aurora/* package tors render from these.
+std/store:new(aclock) {
+    ph: 0.0[f64], u: 0.0[f64], s: 0.0[f64], e: 0.0[f64],
+    cx: 690.0[f64], cy: 325.0[f64],
+    h1x: 690.0[f64], h1y: 325.0[f64], h2x: 690.0[f64], h2y: 325.0[f64],
+    h3x: 690.0[f64], h3y: 325.0[f64], h4x: 690.0[f64], h4y: 325.0[f64],
+    h5x: 690.0[f64], h5y: 325.0[f64], h6x: 690.0[f64], h6y: 325.0[f64],
+    h7x: 690.0[f64], h7y: 325.0[f64], h8x: 690.0[f64], h8y: 325.0[f64],
+    h9x: 690.0[f64], h9y: 325.0[f64], h10x: 690.0[f64], h10y: 325.0[f64],
+    h11x: 690.0[f64], h11y: 325.0[f64], h12x: 690.0[f64], h12y: 325.0[f64],
+    h13x: 690.0[f64], h13y: 325.0[f64], h14x: 690.0[f64], h14y: 325.0[f64],
+    h15x: 690.0[f64], h15y: 325.0[f64], h16x: 690.0[f64], h16y: 325.0[f64],
+    surge: 0.0[f64], pboost: 0.0[f64],
+}
+std/store:new(asegs, capacity: 8) { id: i64, x0: f64, y0: f64, mx: f64, my: f64, x1: f64, y1: f64 }
+std/store:new(acards, capacity: 4) { id: i64, x: f64, lx0: f64, ly0: f64, r0: f64, g0: f64, b0: f64, lx1: f64, ly1: f64, r1: f64, g1: f64, b1: f64 }
 
 // Entry-handle set — refilled each frame from the entries query; a click
 // on a sidebar row resolves sel by membership here.
@@ -190,6 +213,23 @@ oshun:component(seed, spec) {
                 | err dle |> std/io:print.ln(dle)
             |> libs/canvas:frames(win: w, count: if (world.live == 1) 999999 else 9999)
                 ! frame f
+                    // AURORA ENGINE — steps every frame, drawn when tork 18 is picked
+                    |> std/store:stored { aclock.ph: aclock.ph + 0.016, aclock.u: @as(f64, @floatFromInt(@mod(world.frame, 400))) / 400.0 }
+                    |> std/store:stored { world.aseg: @intFromFloat(@floor(aclock.u * 8.0)) }
+                    |> std/store:stored { aclock.s: aclock.u * 8.0 - @floor(aclock.u * 8.0) }
+                    |> libs/math:cos(x: aclock.s * 3.14159265) : acse
+                    |> std/store:stored { aclock.e: 0.5 - 0.5 * acse }
+                    |> std/store:stored { aclock.h16x: aclock.h15x, aclock.h16y: aclock.h15y, aclock.h15x: aclock.h14x, aclock.h15y: aclock.h14y, aclock.h14x: aclock.h13x, aclock.h14y: aclock.h13y, aclock.h13x: aclock.h12x, aclock.h13y: aclock.h12y }
+                    |> std/store:stored { aclock.h12x: aclock.h11x, aclock.h12y: aclock.h11y, aclock.h11x: aclock.h10x, aclock.h11y: aclock.h10y, aclock.h10x: aclock.h9x, aclock.h10y: aclock.h9y, aclock.h9x: aclock.h8x, aclock.h9y: aclock.h8y, aclock.h8x: aclock.h7x, aclock.h8y: aclock.h7y, aclock.h7x: aclock.h6x, aclock.h7y: aclock.h6y }
+                    |> std/store:stored { aclock.h6x: aclock.h5x, aclock.h6y: aclock.h5y, aclock.h5x: aclock.h4x, aclock.h5y: aclock.h4y, aclock.h4x: aclock.h3x, aclock.h4y: aclock.h3y, aclock.h3x: aclock.h2x, aclock.h3y: aclock.h2y, aclock.h2x: aclock.h1x, aclock.h2y: aclock.h1y, aclock.h1x: aclock.cx, aclock.h1y: aclock.cy }
+                    |> std/store:query(asegs)
+                        ! query asg when asg.id == world.aseg
+                            |> std/store:stored { aclock.cx: (1.0 - aclock.e) * (1.0 - aclock.e) * asg.x0 + 2.0 * (1.0 - aclock.e) * aclock.e * asg.mx + aclock.e * aclock.e * asg.x1, aclock.cy: (1.0 - aclock.e) * (1.0 - aclock.e) * asg.y0 + 2.0 * (1.0 - aclock.e) * aclock.e * asg.my + aclock.e * aclock.e * asg.y1 }
+                    |> if (world.frame == 1)
+                        | then |> std/store:stored { aclock.h1x: aclock.cx, aclock.h1y: aclock.cy, aclock.h2x: aclock.cx, aclock.h2y: aclock.cy, aclock.h3x: aclock.cx, aclock.h3y: aclock.cy, aclock.h4x: aclock.cx, aclock.h4y: aclock.cy, aclock.h5x: aclock.cx, aclock.h5y: aclock.cy, aclock.h6x: aclock.cx, aclock.h6y: aclock.cy }
+                            |> std/store:stored { aclock.h7x: aclock.cx, aclock.h7y: aclock.cy, aclock.h8x: aclock.cx, aclock.h8y: aclock.cy, aclock.h9x: aclock.cx, aclock.h9y: aclock.cy, aclock.h10x: aclock.cx, aclock.h10y: aclock.cy, aclock.h11x: aclock.cx, aclock.h11y: aclock.cy, aclock.h12x: aclock.cx, aclock.h12y: aclock.cy }
+                            |> std/store:stored { aclock.h13x: aclock.cx, aclock.h13y: aclock.cy, aclock.h14x: aclock.cx, aclock.h14y: aclock.cy, aclock.h15x: aclock.cx, aclock.h15y: aclock.cy, aclock.h16x: aclock.cx, aclock.h16y: aclock.cy }
+                    |> std/store:stored { aclock.surge: 1.0 / (1.0 + ((aclock.cx - 586.0) * (aclock.cx - 586.0) + (aclock.cy - 222.0) * (aclock.cy - 222.0)) / 7500.0), aclock.pboost: 1.0 / (1.0 + ((aclock.cx - 480.0) * (aclock.cx - 480.0) / 56000.0 + (aclock.cy - 273.0) * (aclock.cy - 273.0) / 4800.0)) }
                     |> std/store:stored { world.frame: world.frame + 1, world.clipn: 0 }
                     // TRANSITION CLOCK — flight t (18f), eased lerp of the
                     // flying chip toward the header slot, chip bg dissolve,
@@ -243,7 +283,20 @@ oshun:component(seed, spec) {
                             |> std/store:insert(entries) { tx: "turnview", sub: "an agent turn — prompt, verdict, tool", tork: 9 }
                                 | row _
                             |> std/store:insert(entries) { tx: "term", sub: "ghostty-vt — a live session in a card", tork: 10 }
-                                | row ts |> std/store:stored { world.termsel: ts }
+                                                                | row ts |> std/store:stored { world.termsel: ts }
+                                    |> std/store:insert(entries) { tx: "aurora", sub: "ui moments — dark aurora composition", tork: 18 }
+                                        | row _ |> std/store:insert(asegs) { id: 0, x0: 690.0, y0: 324.0, mx: 410.0, my: 334.0, x1: 214.0, y1: 364.0 }
+                                            | row _ |> std/store:insert(asegs) { id: 1, x0: 214.0, y0: 364.0, mx: 830.0, my: 362.0, x1: 748.0, y1: 266.0 }
+                                                | row _ |> std/store:insert(asegs) { id: 2, x0: 748.0, y0: 266.0, mx: 610.0, my: 112.0, x1: 404.0, y1: 58.0 }
+                                                    | row _ |> std/store:insert(asegs) { id: 3, x0: 404.0, y0: 58.0, mx: 528.0, my: 98.0, x1: 586.0, y1: 222.0 }
+                                                        | row _ |> std/store:insert(asegs) { id: 4, x0: 586.0, y0: 222.0, mx: 716.0, my: 322.0, x1: 760.0, y1: 374.0 }
+                                                            | row _ |> std/store:insert(asegs) { id: 5, x0: 760.0, y0: 374.0, mx: 938.0, my: 432.0, x1: 896.0, y1: 132.0 }
+                                                                | row _ |> std/store:insert(asegs) { id: 6, x0: 896.0, y0: 132.0, mx: 460.0, my: 26.0, x1: 84.0, y1: 134.0 }
+                                                                    | row _ |> std/store:insert(asegs) { id: 7, x0: 84.0, y0: 134.0, mx: 206.0, my: 332.0, x1: 690.0, y1: 324.0 }
+                                                                        | row _ |> std/store:insert(acards) { id: 0, x: 136.0, lx0: 152.0, ly0: 376.0, r0: 0.34, g0: 0.76, b0: 1.0, lx1: 224.0, ly1: 365.0, r1: 0.78, g1: 0.44, b1: 0.98 }
+                                                                            | row _ |> std/store:insert(acards) { id: 1, x: 312.0, lx0: 382.0, ly0: 365.0, r0: 1.0, g0: 0.84, b0: 0.36, lx1: 458.0, ly1: 372.0, r1: 0.36, g1: 0.94, b1: 0.62 }
+                                                                                | row _ |> std/store:insert(acards) { id: 2, x: 488.0, lx0: 548.0, ly0: 365.0, r0: 0.36, g0: 0.92, b0: 0.96, lx1: 626.0, ly1: 369.0, r1: 0.58, g1: 0.50, b1: 1.0 }
+                                                                                    | row _ |> std/store:insert(acards) { id: 3, x: 664.0, lx0: 718.0, ly0: 366.0, r0: 0.96, g0: 0.46, b0: 0.70, lx1: 808.0, ly1: 370.0, r1: 1.0, g1: 0.68, b1: 0.30 }
                     // Locate the two minted slots by kind — audio kind 2,
                     // doc kind 0; the handles already came back from
                     // file-open, slots derive from the res arrays.
@@ -356,6 +409,13 @@ oshun:component(seed, spec) {
                                 |> std/store:stored { world.sel: rid }
                     |> if (world.frame == 45 and world.live == 0)
                         | then |> libs/canvas:window.snap(path: "/tmp/gallery_pick_rive.bmp")
+                    // select the aurora entry by handle, snap the pick
+                    |> if (world.frame == 46 and world.live == 0)
+                        | then |> std/store:query(entries)
+                            ! query { [row]aq, [id]aid } when aq.tork == 18
+                                |> std/store:stored { world.sel: aid }
+                    |> if (world.frame == 51 and world.live == 0)
+                        | then |> libs/canvas:window.snap(path: "/tmp/gallery_pick_aurora.bmp")
                     // EMIT — blind over view. el.clip carries no eid, so
                     // clip cmds are discriminated by DFS emission order:
                     // clip 0 is the sidebar list, clip 1 the stage.
@@ -401,6 +461,21 @@ oshun:component(seed, spec) {
                             |> libs/canvas:draw.shadow(f, x: fworld.sx0 + 24.0, y: fworld.sy0 + 34.0, w: fworld.sx1 - fworld.sx0 - 48.0, h: fworld.sy1 - fworld.sy0 - 48.0, radius: 18.0, blur: 22.0, r: 0.38, g: 0.45, b: 0.58, a: 0.35)
                             |> libs/canvas:draw.roundrect(f, x: fworld.sx0 + 24.0, y: fworld.sy0 + 24.0, w: fworld.sx1 - fworld.sx0 - 48.0, h: fworld.sy1 - fworld.sy0 - 48.0, radius: 18.0, r: 0.90, g: 0.92, b: 0.96, a: 0.97)
                             |> libs/canvas:draw.text(f, x: fworld.sx0 + 44.0, y: fworld.sy0 + 64.0, size: 10.5, r: 0.38, g: 0.45, b: 0.58, a: 0.72, text: se.sub)
+                            |> if (se.tork == 18)
+                                | then |> libs/math:sin(x: aclock.ph) : as1
+                                    |> libs/math:cos(x: aclock.ph) : ac1
+                                    |> libs/math:sin(x: aclock.ph * 0.75 + 2.1) : as2
+                                    |> libs/math:cos(x: aclock.ph * 0.75 + 2.1) : ac2
+                                    |> libs/canvas:transform.push(f, a: if ((fworld.sx1 - fworld.sx0 - 48.0) / 960.0 < (fworld.sy1 - fworld.sy0 - 48.0) / 540.0) (fworld.sx1 - fworld.sx0 - 48.0) / 960.0 else (fworld.sy1 - fworld.sy0 - 48.0) / 540.0, b: 0.0, c: 0.0, d: if ((fworld.sx1 - fworld.sx0 - 48.0) / 960.0 < (fworld.sy1 - fworld.sy0 - 48.0) / 540.0) (fworld.sx1 - fworld.sx0 - 48.0) / 960.0 else (fworld.sy1 - fworld.sy0 - 48.0) / 540.0, e: fworld.sx0 + 24.0, g: fworld.sy0 + 24.0)
+                                    |> aurora/frame:frame-behind(f, w: 960.0, h: 540.0)
+                                    |> libs/canvas:draw.textface(f, x: 292.0, y: 116.0, size: 41.0, font: 0, r: 0.90, g: 0.91, b: 0.94, a: 0.96, text: "Imagine anything")
+                                    |> libs/canvas:draw.text(f, x: 332.0, y: 174.0, size: 13.0, r: 0.68, g: 0.70, b: 0.74, a: 0.82, text: "Write, design and compose with UI Moments.")
+                                    |> aurora/prompt_box:aurora-prompt-box(f, s1: as1, c1: ac1, s2: as2, c2: ac2, aclock.surge, aclock.pboost, aclock.cx, aclock.cy, prompt: "What would you like to create?")
+                                    |> std/store:query(acards)
+                                        ! query acd
+                                            |> aurora/card:aurora-feature-card(f, acd.x, boost: 1.0 / (1.0 + ((aclock.cx - (acd.x + 79.0)) * (aclock.cx - (acd.x + 79.0)) + (aclock.cy - 404.0) * (aclock.cy - 404.0)) / 8500.0) + 0.55 * aclock.surge, acd.lx0, acd.ly0, acd.r0, acd.g0, acd.b0, acd.lx1, acd.ly1, acd.r1, acd.g1, acd.b1, aclock.cx, aclock.cy, icon: acd.id, bold: 0, title: if (acd.id == 0) "Instant" else if (acd.id == 1) "Any medium" else if (acd.id == 2) "Together" else "Yours", sub: if (acd.id == 0) "Results in seconds" else if (acd.id == 1) "Text, image, sound" else if (acd.id == 2) "Built for teams" else "Export anywhere")
+                                    |> aurora/comet:comet-draw(f, aclock.cx, aclock.cy, aclock.h1x, aclock.h1y, aclock.h2x, aclock.h2y, aclock.h3x, aclock.h3y, aclock.h4x, aclock.h4y, aclock.h5x, aclock.h5y, aclock.h6x, aclock.h6y, aclock.h7x, aclock.h7y, aclock.h8x, aclock.h8y, aclock.h9x, aclock.h9y, aclock.h10x, aclock.h10y, aclock.h11x, aclock.h11y, aclock.h12x, aclock.h12y, aclock.h13x, aclock.h13y, aclock.h14x, aclock.h14y, aclock.h15x, aclock.h15y, aclock.h16x, aclock.h16y)
+                                    |> libs/canvas:transform.pop(f)
                             |> if (se.tork == 0)
                                 | then |> libs/components:hub(win: w, f, text: "bridge", cx: (fworld.sx0 + fworld.sx1) / 2.0, cy: (fworld.sy0 + fworld.sy1) / 2.0 - 10.0, r: 64.0, glow: 0.75)
                             |> if (se.tork == 1)
