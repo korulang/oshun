@@ -14,6 +14,7 @@
 ~pub tor aurora-prompt-box {
     f: *libs/canvas:Frame<frame>,
     s1: f64, c1: f64, s2: f64, c2: f64,
+    ph: f64,
     surge: f64, pboost: f64,
     cx: f64, cy: f64,
     prompt: string,
@@ -32,15 +33,35 @@
     |> libs/canvas:draw.shadow(f, x: 446.0 - 14.0 * s1, y: 320.0, w: 132.0, h: 5.0, radius: 2.5, blur: 18.0, r: 0.76, g: 0.42, b: 0.98, a: 0.36 + 0.16 * surge)
     |> libs/canvas:draw.shadow(f, x: 560.0 - 10.0 * c1, y: 320.0, w: 118.0, h: 5.0, radius: 2.5, blur: 18.0, r: 0.42, g: 0.70, b: 1.0, a: 0.34 + 0.14 * surge)
     |> libs/canvas:draw.shadow(f, x: 644.0, y: 320.0, w: 94.0, h: 5.0, radius: 2.5, blur: 18.0, r: 0.38, g: 0.88, b: 1.0, a: 0.40 + 0.16 * surge)
+    // Rim hue wheel — six blobs tile the perimeter clockwise; each carries
+    // hue(angle + phase), so the rainbow travels around the rim over time.
+    |> libs/math:sin(x: ph + 0.000) : sra
+    |> libs/math:sin(x: ph + 0.000 + 2.094) : sga
+    |> libs/math:sin(x: ph + 0.000 + 4.189) : sba
+    |> libs/math:sin(x: ph + 1.047) : srb
+    |> libs/math:sin(x: ph + 1.047 + 2.094) : sgb
+    |> libs/math:sin(x: ph + 1.047 + 4.189) : sbb
+    |> libs/math:sin(x: ph + 2.094) : src
+    |> libs/math:sin(x: ph + 2.094 + 2.094) : sgc
+    |> libs/math:sin(x: ph + 2.094 + 4.189) : sbc
+    |> libs/math:sin(x: ph + 3.141) : srd
+    |> libs/math:sin(x: ph + 3.141 + 2.094) : sgd
+    |> libs/math:sin(x: ph + 3.141 + 4.189) : sbd
+    |> libs/math:sin(x: ph + 4.188) : sre
+    |> libs/math:sin(x: ph + 4.188 + 2.094) : sge
+    |> libs/math:sin(x: ph + 4.188 + 4.189) : sbe
+    |> libs/math:sin(x: ph + 5.235) : srf
+    |> libs/math:sin(x: ph + 5.235 + 2.094) : sgf
+    |> libs/math:sin(x: ph + 5.235 + 4.189) : sbf
     // Luminous crisp 2pt iridescent rim
     |> libs/canvas:draw.clip.push.round(f, x: 218.0, y: 222.0, w: 524.0, h: 102.0, radius: 22.0)
     |> libs/canvas:draw.roundrect(f, x: 218.0, y: 222.0, w: 524.0, h: 102.0, radius: 22.0, r: 0.56, g: 0.78, b: 0.96, a: 0.90)
-    |> libs/canvas:draw.gradient.radial(f, x: 110.0, y: 120.0, w: 280.0, h: 280.0, radius: 140.0, cx: 250.0 + 18.0 * s1, cy: 260.0, cr: 140.0, r0: 0.42, g0: 0.92, b0: 1.0, a0: 0.98, r1: 0.42, g1: 0.92, b1: 1.0, a1: 0.0)
-    |> libs/canvas:draw.gradient.radial(f, x: 365.0, y: 90.0, w: 280.0, h: 280.0, radius: 140.0, cx: 505.0 + 22.0 * c1, cy: 230.0, cr: 140.0, r0: 1.0, g0: 0.94, b0: 0.46, a0: 0.98, r1: 1.0, g1: 0.94, b1: 0.46, a1: 0.0)
-    |> libs/canvas:draw.gradient.radial(f, x: 560.0, y: 110.0, w: 260.0, h: 260.0, radius: 130.0, cx: 690.0 + 12.0 * s2, cy: 240.0, cr: 130.0, r0: 0.44, g0: 0.98, b0: 0.78, a0: 0.98, r1: 0.44, g1: 0.98, b1: 0.78, a1: 0.0)
-    |> libs/canvas:draw.gradient.radial(f, x: 590.0, y: 170.0, w: 260.0, h: 260.0, radius: 130.0, cx: 720.0, cy: 300.0, cr: 130.0, r0: 0.50, g0: 0.90, b0: 1.0, a0: 0.98, r1: 0.50, g1: 0.90, b1: 1.0, a1: 0.0)
-    |> libs/canvas:draw.gradient.radial(f, x: 345.0, y: 195.0, w: 280.0, h: 280.0, radius: 140.0, cx: 485.0 - 20.0 * s1, cy: 335.0, cr: 140.0, r0: 1.0, g0: 0.56, b0: 0.90, a0: 0.98, r1: 1.0, g1: 0.56, b1: 0.90, a1: 0.0)
-    |> libs/canvas:draw.gradient.radial(f, x: 165.0, y: 195.0, w: 240.0, h: 240.0, radius: 120.0, cx: 285.0 + 16.0 * c2, cy: 315.0, cr: 120.0, r0: 1.0, g0: 0.66, b0: 0.44, a0: 0.96, r1: 1.0, g1: 0.66, b1: 0.44, a1: 0.0)
+    |> libs/canvas:draw.gradient.radial(f, x: 110.0, y: 120.0, w: 280.0, h: 280.0, radius: 140.0, cx: 250.0 + 18.0 * s1, cy: 260.0, cr: 140.0, r0: 0.5 + 0.5 * sra, g0: 0.5 + 0.5 * sga, b0: 0.5 + 0.5 * sba, a0: 0.98, r1: 0.5 + 0.5 * sra, g1: 0.5 + 0.5 * sga, b1: 0.5 + 0.5 * sba, a1: 0.0)
+    |> libs/canvas:draw.gradient.radial(f, x: 365.0, y: 90.0, w: 280.0, h: 280.0, radius: 140.0, cx: 505.0 + 22.0 * c1, cy: 230.0, cr: 140.0, r0: 0.5 + 0.5 * srb, g0: 0.5 + 0.5 * sgb, b0: 0.5 + 0.5 * sbb, a0: 0.98, r1: 0.5 + 0.5 * srb, g1: 0.5 + 0.5 * sgb, b1: 0.5 + 0.5 * sbb, a1: 0.0)
+    |> libs/canvas:draw.gradient.radial(f, x: 560.0, y: 110.0, w: 260.0, h: 260.0, radius: 130.0, cx: 690.0 + 12.0 * s2, cy: 240.0, cr: 130.0, r0: 0.5 + 0.5 * src, g0: 0.5 + 0.5 * sgc, b0: 0.5 + 0.5 * sbc, a0: 0.98, r1: 0.5 + 0.5 * src, g1: 0.5 + 0.5 * sgc, b1: 0.5 + 0.5 * sbc, a1: 0.0)
+    |> libs/canvas:draw.gradient.radial(f, x: 590.0, y: 170.0, w: 260.0, h: 260.0, radius: 130.0, cx: 720.0, cy: 300.0, cr: 130.0, r0: 0.5 + 0.5 * srd, g0: 0.5 + 0.5 * sgd, b0: 0.5 + 0.5 * sbd, a0: 0.98, r1: 0.5 + 0.5 * srd, g1: 0.5 + 0.5 * sgd, b1: 0.5 + 0.5 * sbd, a1: 0.0)
+    |> libs/canvas:draw.gradient.radial(f, x: 345.0, y: 195.0, w: 280.0, h: 280.0, radius: 140.0, cx: 485.0 - 20.0 * s1, cy: 335.0, cr: 140.0, r0: 0.5 + 0.5 * sre, g0: 0.5 + 0.5 * sge, b0: 0.5 + 0.5 * sbe, a0: 0.98, r1: 0.5 + 0.5 * sre, g1: 0.5 + 0.5 * sge, b1: 0.5 + 0.5 * sbe, a1: 0.0)
+    |> libs/canvas:draw.gradient.radial(f, x: 165.0, y: 195.0, w: 240.0, h: 240.0, radius: 120.0, cx: 285.0 + 16.0 * c2, cy: 315.0, cr: 120.0, r0: 0.5 + 0.5 * srf, g0: 0.5 + 0.5 * sgf, b0: 0.5 + 0.5 * sbf, a0: 0.98, r1: 0.5 + 0.5 * srf, g1: 0.5 + 0.5 * sgf, b1: 0.5 + 0.5 * sbf, a1: 0.0)
     |> libs/canvas:draw.gradient.radial(f, x: cx - 84.0, y: cy - 84.0, w: 168.0, h: 168.0, radius: 84.0, cx, cy, cr: 84.0, r0: 1.0, g0: 0.99, b0: 0.97, a0: 0.92 * pboost, r1: 1.0, g1: 0.99, b1: 0.97, a1: 0.0)
     |> libs/canvas:draw.clip.pop(f)
     // Dark glass interior + inward bleed

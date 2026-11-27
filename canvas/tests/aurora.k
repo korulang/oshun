@@ -155,7 +155,7 @@ libs/canvas:window.open(width: 960, height: 540, title: "UI Moments — aurora")
             |> libs/canvas:draw.textface(f, x: clock.hx, y: 116.0, size: 41.0, font: world.bold, r: 0.90, g: 0.91, b: 0.94, a: 0.96, text: "Imagine anything")
             |> libs/canvas:draw.text(f, x: clock.sx, y: 174.0, size: 13.0, r: 0.68, g: 0.70, b: 0.74, a: 0.82, text: "Write, design and compose with UI Moments.")
             // Prompt box + feature cards, both reacting to the comet
-            |> aurora/prompt_box:aurora-prompt-box(f, s1, c1, s2, c2, clock.surge, clock.pboost, clock.cx, clock.cy, prompt: "What would you like to create?")
+            |> aurora/prompt_box:aurora-prompt-box(f, s1, c1, s2, c2, clock.surge, clock.pboost, clock.ph, clock.cx, clock.cy, prompt: "What would you like to create?")
             |> std/store:query(cards)
                 ! query cd
                     |> aurora/card:aurora-feature-card(f, cd.x, boost: 1.0 / (1.0 + ((clock.cx - (cd.x + 79.0)) * (clock.cx - (cd.x + 79.0)) + (clock.cy - 404.0) * (clock.cy - 404.0)) / 8500.0) + 0.55 * clock.surge, cd.lx0, cd.ly0, cd.r0, cd.g0, cd.b0, cd.lx1, cd.ly1, cd.r1, cd.g1, cd.b1, clock.cx, clock.cy, icon: cd.id, world.bold, title: if (cd.id == 0) "Instant" else if (cd.id == 1) "Any medium" else if (cd.id == 2) "Together" else "Yours", sub: if (cd.id == 0) "Results in seconds" else if (cd.id == 1) "Text, image, sound" else if (cd.id == 2) "Built for teams" else "Export anywhere")

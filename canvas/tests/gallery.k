@@ -470,7 +470,7 @@ oshun:component(seed, spec) {
                                     |> aurora/frame:frame-behind(f, w: 960.0, h: 540.0)
                                     |> libs/canvas:draw.textface(f, x: 292.0, y: 116.0, size: 41.0, font: 0, r: 0.90, g: 0.91, b: 0.94, a: 0.96, text: "Imagine anything")
                                     |> libs/canvas:draw.text(f, x: 332.0, y: 174.0, size: 13.0, r: 0.68, g: 0.70, b: 0.74, a: 0.82, text: "Write, design and compose with UI Moments.")
-                                    |> aurora/prompt_box:aurora-prompt-box(f, s1: as1, c1: ac1, s2: as2, c2: ac2, aclock.surge, aclock.pboost, aclock.cx, aclock.cy, prompt: "What would you like to create?")
+                                    |> aurora/prompt_box:aurora-prompt-box(f, s1: as1, c1: ac1, s2: as2, c2: ac2, aclock.surge, aclock.pboost, aclock.ph, aclock.cx, aclock.cy, prompt: "What would you like to create?")
                                     |> std/store:query(acards)
                                         ! query acd
                                             |> aurora/card:aurora-feature-card(f, acd.x, boost: 1.0 / (1.0 + ((aclock.cx - (acd.x + 79.0)) * (aclock.cx - (acd.x + 79.0)) + (aclock.cy - 404.0) * (aclock.cy - 404.0)) / 8500.0) + 0.55 * aclock.surge, acd.lx0, acd.ly0, acd.r0, acd.g0, acd.b0, acd.lx1, acd.ly1, acd.r1, acd.g1, acd.b1, aclock.cx, aclock.cy, icon: acd.id, bold: 0, title: if (acd.id == 0) "Instant" else if (acd.id == 1) "Any medium" else if (acd.id == 2) "Together" else "Yours", sub: if (acd.id == 0) "Results in seconds" else if (acd.id == 1) "Text, image, sound" else if (acd.id == 2) "Built for teams" else "Export anywhere")
