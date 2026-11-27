@@ -161,7 +161,7 @@ libs/canvas:window.open(width: 960, height: 540, title: "UI Moments — aurora")
                     |> aurora/card:aurora-feature-card(f, cd.x, boost: 1.0 / (1.0 + ((clock.cx - (cd.x + 79.0)) * (clock.cx - (cd.x + 79.0)) + (clock.cy - 404.0) * (clock.cy - 404.0)) / 8500.0) + 0.55 * clock.surge, cd.lx0, cd.ly0, cd.r0, cd.g0, cd.b0, cd.lx1, cd.ly1, cd.r1, cd.g1, cd.b1, clock.cx, clock.cy, icon: cd.id, world.bold, title: if (cd.id == 0) "Instant" else if (cd.id == 1) "Any medium" else if (cd.id == 2) "Together" else "Yours", sub: if (cd.id == 0) "Results in seconds" else if (cd.id == 1) "Text, image, sound" else if (cd.id == 2) "Built for teams" else "Export anywhere")
             // THE SANDWICH, part 2: the comet flies over everything
             |> aurora/comet:comet-draw(f, clock.cx, clock.cy, clock.h1x, clock.h1y, clock.h2x, clock.h2y, clock.h3x, clock.h3y, clock.h4x, clock.h4y, clock.h5x, clock.h5y, clock.h6x, clock.h6y, clock.h7x, clock.h7y, clock.h8x, clock.h8y, clock.h9x, clock.h9y, clock.h10x, clock.h10y, clock.h11x, clock.h11y, clock.h12x, clock.h12y, clock.h13x, clock.h13y, clock.h14x, clock.h14y, clock.h15x, clock.h15y, clock.h16x, clock.h16y)
-            |> libs/canvas:draw.bloom(f, threshold: 0.22, radius: 16.0, intensity: 0.85)
+            |> libs/canvas:draw.bloom(f, threshold: 0.3, radius: 18.0, intensity: 0.9)
             // Scripted 4-beat snapshots when launched with `snap`
             |> if (world.snap == 1)
                 | then |> if (world.frame == 148)
