@@ -1,0 +1,37 @@
+// aurora-frame — the BEHIND half of the aurora sandwich: jet-black field plus
+// the two chromatic orbital corner arcs. Consumer composition per frame:
+//
+//   comet-step |> frame-behind(f) |> [your content] |> comet-draw(f)
+//
+// The comet is always the front half (it flies over the page), so it lives in
+// comet.kz; everything ambient and static lives here. w/h parameterize the
+// backdrop fill; the arcs are tuned for 960x540 and scale-agnostic since they
+// anchor to corners by hand-tuned bezier points (graduate debt: truly
+// corner-relative arcs need the canvas size as params — same debt class as
+// lantern_card's fixed geometry).
+
+~import libs/canvas
+
+~pub tor frame-behind {
+    f: *libs/canvas:Frame<frame>,
+    w: f64,
+    h: f64,
+}
+
+~frame-behind = libs/canvas:draw.roundrect(f, x: 0.0, y: 0.0, w, h, radius: 0.0, r: 0.018, g: 0.018, b: 0.022, a: 1.0)
+    // Top-left sweeping arc — 7-width atmospheric falloff into bright core
+    |> libs/canvas:draw.bezier(f, x0: 214.0, y0: -6.0, x1: 146.0, y1: 132.0, x2: -6.0, y2: 178.0, w: 18.0, r: 0.65, g: 0.16, b: 0.24, a: 0.025)
+    |> libs/canvas:draw.bezier(f, x0: 214.0, y0: -6.0, x1: 146.0, y1: 132.0, x2: -6.0, y2: 178.0, w: 13.0, r: 0.78, g: 0.22, b: 0.22, a: 0.04)
+    |> libs/canvas:draw.bezier(f, x0: 214.0, y0: -6.0, x1: 146.0, y1: 132.0, x2: -6.0, y2: 178.0, w: 9.0, r: 0.90, g: 0.30, b: 0.22, a: 0.065)
+    |> libs/canvas:draw.bezier(f, x0: 214.5, y0: -5.5, x1: 146.5, y1: 132.5, x2: -5.5, y2: 178.5, w: 6.0, r: 0.68, g: 0.28, b: 0.78, a: 0.12)
+    |> libs/canvas:draw.bezier(f, x0: 214.4, y0: -5.6, x1: 146.4, y1: 132.4, x2: -5.6, y2: 178.4, w: 3.6, r: 0.96, g: 0.44, b: 0.38, a: 0.32)
+    |> libs/canvas:draw.bezier(f, x0: 214.0, y0: -6.0, x1: 146.0, y1: 132.0, x2: -6.0, y2: 178.0, w: 2.0, r: 1.0, g: 0.66, b: 0.42, a: 0.82)
+    |> libs/canvas:draw.bezier(f, x0: 214.0, y0: -6.0, x1: 146.0, y1: 132.0, x2: -6.0, y2: 178.0, w: 0.95, r: 1.0, g: 0.95, b: 0.90, a: 0.96)
+    // Bottom-right sweeping arc
+    |> libs/canvas:draw.bezier(f, x0: 826.0, y0: 546.0, x1: 866.0, y1: 462.0, x2: 966.0, y2: 428.0, w: 18.0, r: 0.56, g: 0.18, b: 0.46, a: 0.025)
+    |> libs/canvas:draw.bezier(f, x0: 826.0, y0: 546.0, x1: 866.0, y1: 462.0, x2: 966.0, y2: 428.0, w: 13.0, r: 0.72, g: 0.22, b: 0.42, a: 0.045)
+    |> libs/canvas:draw.bezier(f, x0: 826.0, y0: 546.0, x1: 866.0, y1: 462.0, x2: 966.0, y2: 428.0, w: 9.0, r: 0.88, g: 0.28, b: 0.38, a: 0.075)
+    |> libs/canvas:draw.bezier(f, x0: 825.5, y0: 545.5, x1: 865.5, y1: 461.5, x2: 965.5, y2: 427.5, w: 6.0, r: 0.46, g: 0.36, b: 0.96, a: 0.14)
+    |> libs/canvas:draw.bezier(f, x0: 825.6, y0: 545.6, x1: 865.6, y1: 461.6, x2: 965.6, y2: 427.6, w: 3.6, r: 0.96, g: 0.40, b: 0.52, a: 0.34)
+    |> libs/canvas:draw.bezier(f, x0: 826.0, y0: 546.0, x1: 866.0, y1: 462.0, x2: 966.0, y2: 428.0, w: 2.0, r: 1.0, g: 0.60, b: 0.44, a: 0.84)
+    |> libs/canvas:draw.bezier(f, x0: 826.0, y0: 546.0, x1: 866.0, y1: 462.0, x2: 966.0, y2: 428.0, w: 0.95, r: 1.0, g: 0.93, b: 0.92, a: 0.96)

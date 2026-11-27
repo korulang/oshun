@@ -6,6 +6,7 @@
     "oshun": "../..",
     "kr": "../../../koru-rive",
     "probe": "./riveprobe",
-    "std_grid": "../../koru/koru_std"
+    "std_grid": "../../koru/koru_std",
+    "aurora": "../aurora"
   }
 }
