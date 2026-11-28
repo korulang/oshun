@@ -64,6 +64,10 @@ pub fn serviceRunLoop() void {
     _ = CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, true);
 }
 
+pub fn serviceRunLoopWait(seconds: f64) void {
+    _ = CFRunLoopRunInMode(kCFRunLoopDefaultMode, seconds, true);
+}
+
 // One drain of the app's pending NSEvent queue — sendEvent routes each
 // to its window; updateWindows flushes pending display. Shared by both
 // pumps and by the dialog spin loop (a modal dialog is a nested pump).

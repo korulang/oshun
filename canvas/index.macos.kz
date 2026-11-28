@@ -2361,7 +2361,7 @@ fn overlayOrigin(width: f64, height: f64) NSPoint {
     hidEnsure();
 }
 
-~pub tor frames { win: *Window<!opened|!active>, count: ?i32 }
+~pub tor frames { win: *Window<!opened|!active>, count: ?i32, persistent: ?i32 }
 ! frame *Frame<frame!>
 ! ?key-down libs/canvas:KeyData
 ! ?mouse-down libs/canvas:MouseData
@@ -2378,6 +2378,7 @@ fn overlayOrigin(width: f64, height: f64) NSPoint {
 
 ~proc frames|zig {
     const __cap: ?i64 = if (@as(?i32, count)) |c| @intCast(c) else null;
+    const __persistent = if (@as(?i32, persistent)) |p| p != 0 else false;
     // Live-resize path: during an edge drag this loop is parked inside
     // sendEvent:, so the windowResized: IMP draws through frame_cb instead.
     $mod.frame_cb = frame;
@@ -2437,8 +2438,15 @@ fn overlayOrigin(width: f64, height: f64) NSPoint {
         }
         if ($mod.H.should_quit) break;
         if (!$mod.send(bool, win.win, $mod.sel("isVisible"))) {
-            close();
-            break;
+            if (!__persistent) {
+                close();
+                break;
+            }
+            // Persistent surfaces keep pumping while ordered out so a hidden
+            // window can hear the next summon. Wait briefly for run-loop work
+            // instead of busy-spinning without a drawable.
+            $mod.H.serviceRunLoopWait(0.004);
+            continue;
         }
 
         // Track the live size every iteration: vp is layout points so the
@@ -2493,7 +2501,7 @@ fn overlayOrigin(width: f64, height: f64) NSPoint {
 ~pub tor release.frame { f: *Frame<!frame> }
 ~proc release.frame|zig { _ = &f; }
 
-~pub tor window.close { win: *Window<!active> }
+~pub tor window.close { win: *Window<!opened|!active> }
 
 ~proc window.close|zig {
     const pool = objc_autoreleasePoolPush();
