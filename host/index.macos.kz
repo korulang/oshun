@@ -1550,9 +1550,9 @@ fn micDrainResampled(max: i64, err_out: *i32) ?[]u8 {
 // Paste delivery — the delivery half of dictation: NSPasteboard + a
 // synthesized Cmd+V into the focused app (unmute-dictation's
 // key-poster.swift pattern, native). CGEventPost needs an Accessibility /
-// Input-Monitoring grant for the posting process and fails SILENTLY when
-// denied — the pasteboard write is the verifiable half (paste.read),
-// the keystroke's receipt is a focused text field.
+// Input-Monitoring grant for the posting process. CGEventPost itself
+// fails silently when denied, so this verb checks AX trust first and fails
+// loudly; the pasteboard write remains verifiable through paste.read.
 // ============================================================================
 
 extern fn CGEventCreateKeyboardEvent(src: Id, keycode: u16, down: bool) Id;
@@ -1569,6 +1569,7 @@ extern fn CGEventPost(tap: u32, ev: Id) void;
 fn pasteTextProc(text: []const u8) ?[]const u8 {
     const pool = objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
+    if (!AXIsProcessTrusted()) return "host: accessibility/input-monitoring denied";
     const pb = send(Id, cls("NSPasteboard"), sel("generalPasteboard"));
     send(void, pb, sel("clearContents"));
     const zbuf = std.heap.page_allocator.allocSentinel(u8, text.len, 0) catch @panic("host: OOM");
