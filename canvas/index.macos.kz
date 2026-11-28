@@ -765,6 +765,7 @@ fn instFlush(f: *Frame) void {
 
 const atlas_initial: u32 = 2048;
 const atlas_max: u32 = 4096;
+const path_atlas_max: u32 = 8192; // clip masks + path rasters are viewport-scale; glyph/image stay 4096
 const atlas_pad: u32 = 1;
 const atlas_bins: u8 = 4; // subpixel bins per pixel, horizontal
 
@@ -773,6 +774,7 @@ const atlas_bins: u8 = 4; // subpixel bins per pixel, horizontal
 // owning atlas decides texture format, key space, and what resets mean.
 const Shelf = struct {
     size: u32,
+    max: u32,
     x: u32 = 0,
     y: u32 = 0,
     h: u32 = 0,
@@ -794,7 +796,7 @@ const Shelf = struct {
     // owner rebuilds its texture and clears its key map — every entry
     // must re-rasterize/re-pack against the NEW texel space.
     fn grow(s: *Shelf) void {
-        if (s.size < atlas_max) s.size *= 2;
+        if (s.size < s.max) s.size *= 2;
         s.x = 0;
         s.y = 0;
         s.h = 0;
@@ -827,7 +829,7 @@ const GlyphAtlas = struct {
     }
 
     fn init(device: Id, scale: f32) GlyphAtlas {
-        return .{ .device = device, .texture = makeTexture(device, atlas_initial), .shelf = .{ .size = atlas_initial }, .scale = scale };
+        return .{ .device = device, .texture = makeTexture(device, atlas_initial), .shelf = .{ .size = atlas_initial, .max = atlas_max }, .scale = scale };
     }
 
     fn deinit(a: *GlyphAtlas) void {
@@ -837,7 +839,7 @@ const GlyphAtlas = struct {
     }
 
     fn makeRoom(a: *GlyphAtlas) void {
-        const grew = a.shelf.size < atlas_max;
+        const grew = a.shelf.size < a.shelf.max;
         a.shelf.grow();
         if (grew) {
             send(void, a.texture, sel("release"));
@@ -1120,7 +1122,7 @@ const ImageAtlas = struct {
     }
 
     fn init(device: Id) ImageAtlas {
-        return .{ .device = device, .texture = makeTexture(device, atlas_initial), .shelf = .{ .size = atlas_initial } };
+        return .{ .device = device, .texture = makeTexture(device, atlas_initial), .shelf = .{ .size = atlas_initial, .max = atlas_max } };
     }
 
     fn deinit(a: *ImageAtlas) void {
@@ -1135,7 +1137,7 @@ const ImageAtlas = struct {
     fn beginFrame(a: *ImageAtlas) void {
         if (!a.needs_reset) return;
         a.needs_reset = false;
-        if (a.shelf.size < atlas_max) {
+        if (a.shelf.size < a.shelf.max) {
             a.shelf.grow();
             send(void, a.texture, sel("release"));
             a.texture = makeTexture(a.device, a.shelf.size);
@@ -1208,7 +1210,7 @@ const PathAtlas = struct {
     }
 
     fn init(device: Id) PathAtlas {
-        return .{ .device = device, .texture = makeTexture(device, atlas_initial), .shelf = .{ .size = atlas_initial } };
+        return .{ .device = device, .texture = makeTexture(device, path_atlas_max), .shelf = .{ .size = path_atlas_max, .max = path_atlas_max } };
     }
 
     fn deinit(a: *PathAtlas) void {
@@ -1223,7 +1225,7 @@ const PathAtlas = struct {
         a.shelf.x = 0;
         a.shelf.y = 0;
         a.shelf.h = 0;
-        if (a.needs_reset and a.shelf.size < atlas_max) {
+        if (a.needs_reset and a.shelf.size < a.shelf.max) {
             a.shelf.grow();
             send(void, a.texture, sel("release"));
             a.texture = makeTexture(a.device, a.shelf.size);
@@ -3659,7 +3661,7 @@ fn rasterizePath(
     const y1 = @ceil(maxy + stroke_pad);
     const w: usize = @intFromFloat(x1 - x0);
     const h: usize = @intFromFloat(y1 - y0);
-    if (w == 0 or h == 0 or w > atlas_max or h > atlas_max) return null;
+    if (w == 0 or h == 0 or w > path_atlas_max or h > path_atlas_max) return null;
 
     const cpath = CGPathCreateMutable();
     if (cpath == null) return null;
@@ -4065,7 +4067,7 @@ fn traceClipMac(w: usize, h: usize, acc: []const u8) void {
         w = @intFromFloat(x1 - x0);
         h = @intFromFloat(y1 - y0);
         empty_mask = false;
-        if (w > atlas_max or h > atlas_max)
+        if (w > path_atlas_max or h > path_atlas_max)
             @panic("metal: draw.clip.push.path mask doesn't fit the path atlas");
     }
 
