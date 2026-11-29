@@ -106,6 +106,15 @@ extern fn CFArrayGetValueAtIndex(arr: CId, i: isize) callconv(.c) Id;
 extern fn CFDictionaryGetValue(dict: CId, key: ?*const anyopaque) callconv(.c) Id;
 extern fn CFHash(ref: ?*const anyopaque) callconv(.c) usize;
 extern fn CACurrentMediaTime() callconv(.c) f64;
+// Layer-tree edits (orderFront/orderOut) are collected into the current
+// CoreAnimation transaction and only reach the window server when that
+// transaction commits — normally at the end of a run-loop iteration. A proc
+// that blocks the main thread after hide() therefore leaves a stale pill on
+// screen for the whole duration of the block. Flushing makes the change
+// take effect at the call site instead of at the next loop turn.
+fn caFlush() void {
+    send(void, cls("CATransaction"), sel("flush"));
+}
 extern fn CGDataProviderCreateWithFilename(filename: [*:0]const u8) callconv(.c) Id;
 extern fn CGFontCreateWithDataProvider(provider: Id) callconv(.c) Id;
 extern fn CTFontCreateWithGraphicsFont(graphicsFont: Id, size: f64, matrix: ?*const anyopaque, attributes: Id) callconv(.c) Id;
@@ -2320,9 +2329,14 @@ fn overlayOrigin(width: f64, height: f64) NSPoint {
 // stays in the app they were dictating into.
 ~pub tor window.show { win: *Window<opened|active> }
 ~proc window.show|zig {
+    $mod.H.mark("window.show.enter");
     const wf = send(NSRect, win.win, sel("frame"));
     send1(void, NSPoint, win.win, sel("setFrameOrigin:"), overlayOrigin(wf.size.width, wf.size.height));
     send1(void, Id, win.win, sel("orderFrontRegardless"), @as(Id, null));
+    // Commit the ordering now: the caller is about to block on audio setup
+    // and the next run-loop turn will not come until it returns.
+    caFlush();
+    $mod.H.mark("window.show.exit");
 }
 
 // Order the overlay out — the token lives on; the next show()+frames cycle
@@ -2338,7 +2352,14 @@ fn overlayOrigin(width: f64, height: f64) NSPoint {
 
 ~pub tor window.hide { win: *Window<opened|active> }
 ~proc window.hide|zig {
+    $mod.H.mark("window.hide.enter");
     send1(void, Id, win.win, sel("orderOut:"), @as(Id, null));
+    // The release arm runs transcription + rewrite inline before the pump
+    // gets another turn. Without this flush the order-out sits in an
+    // uncommitted transaction and the pill stays on screen for that whole
+    // window — the jarring "it waits for the rewrite" effect.
+    caFlush();
+    $mod.H.mark("window.hide.exit");
 }
 
 // The frame loop — the `opened -> active` transition, same bracket shape as
@@ -2413,6 +2434,10 @@ fn overlayOrigin(width: f64, height: f64) NSPoint {
         // spins the run loop — without this, timers, tracking areas, and
         // the system menu bar's auto-hide reveal are all starved.
         $mod.H.serviceRunLoop();
+        // Deferred host chores (clipboard hand-back after a paste). Runs every
+        // iteration whether the surface is visible or hidden, which is exactly
+        // when a restore is pending — the pill is already ordered out.
+        $mod.H.housekeeping();
 
         // Mailbox -> effect arms, the dispatch site. Two rings, one drain:
         // the window's own buffer, then the host's tray ring — a menu click
@@ -2432,7 +2457,15 @@ fn overlayOrigin(width: f64, height: f64) NSPoint {
             switch (hev) {
                 .tray => |td| tray_action(td),
                 .menu => |md| menu_action(md),
-                .hotkey => |hk| hotkey(hk),
+                .hotkey => |hk| {
+                    // Start a press cycle only on key-down; the release edge
+                    // is what ends dictation, not what must feel instant.
+                    if (hk.down != 0) {
+                        $mod.H.dbg_press = true;
+                        $mod.H.mark("hotkey.dispatch");
+                    }
+                    hotkey(hk);
+                },
                 .remote_button => |rd| remote_button(.{ .button = rd.button, .page = rd.page, .down = rd.down }),
             }
         }
@@ -2484,6 +2517,13 @@ fn overlayOrigin(width: f64, height: f64) NSPoint {
         $mod.send(void, __f.encoder, $mod.sel("endEncoding"));
         $mod.send1(void, $mod.Id, buf, $mod.sel("presentDrawable:"), drawable);
         $mod.send(void, buf, $mod.sel("commit"));
+        // End of the press cycle: everything the user perceives as "the pill
+        // appeared" has been recorded by here. Clear the gate so the visible
+        // pump's steady-state frames stay unlogged.
+        if ($mod.H.dbg_press) {
+            $mod.H.mark("frame.commit");
+            $mod.H.dbg_press = false;
+        }
         // A snapshot request issued inside the frame body is serviced here —
         // same iteration, after commit, while the drawable is still ours.
         if ($mod.snap_pending) {
@@ -2956,11 +2996,14 @@ pub const Surface = struct {
 ~pub tor draw.capture { f: *Frame<frame> }
 
 ~proc draw.capture|zig {
+    const __dbg = $mod.H.dbg_press;
+    if (__dbg) $mod.H.mark("capture.enter");
     instFlush(f);
     send(void, f.encoder, sel("endEncoding"));
     const tw = send(u64, f.target, sel("width"));
     const th = send(u64, f.target, sel("height"));
     var st = f.scene_tex.*;
+    var __alloced = false;
     if (st == null or send(u64, st, sel("width")) != tw or send(u64, st, sel("height")) != th) {
         if (st != null) send(void, st, sel("release"));
         const tdesc = send4(
@@ -2975,7 +3018,11 @@ pub const Surface = struct {
         st = send1(Id, Id, f.device, sel("newTextureWithDescriptor:"), tdesc);
         if (st == null) @panic("metal: draw.capture scene texture allocation failed");
         f.scene_tex.* = st;
+        __alloced = true;
     }
+    // Distinguishes "first capture pays a lazy allocation" from "capture is
+    // just expensive" — the two have different fixes.
+    if (__dbg) $mod.H.mark(if (__alloced) "capture.alloc" else "capture.reuse");
     const blit = send(Id, f.cmd, sel("blitCommandEncoder"));
     send2(void, Id, Id, blit, sel("copyFromTexture:toTexture:"), f.target, st);
     send(void, blit, sel("endEncoding"));
@@ -2987,6 +3034,7 @@ pub const Surface = struct {
     send1(void, u64, ratt, sel("setStoreAction:"), 1);
     f.encoder = send1(Id, Id, f.cmd, sel("renderCommandEncoderWithDescriptor:"), rdesc);
     f.captured = true;
+    if (__dbg) $mod.H.mark("capture.exit");
 }
 
 // Frosted glass — a pane of ground glass over the captured scene. The

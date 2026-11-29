@@ -52,6 +52,8 @@ pub extern var NSDefaultRunLoopMode: Id;
 pub extern var kCFRunLoopDefaultMode: Id;
 pub extern fn CFRunLoopRunInMode(mode: Id, seconds: f64, handled: bool) callconv(.c) i32;
 pub extern fn AXIsProcessTrusted() callconv(.c) bool;
+pub extern fn AXIsProcessTrustedWithOptions(options: Id) callconv(.c) bool;
+pub extern var kAXTrustedCheckOptionPrompt: Id;
 pub extern fn AXUIElementCreateSystemWide() callconv(.c) Id;
 pub extern fn AXUIElementCopyAttributeValue(element: Id, attribute: Id, value: *Id) callconv(.c) i32;
 
@@ -66,6 +68,41 @@ pub fn serviceRunLoop() void {
 
 pub fn serviceRunLoopWait(seconds: f64) void {
     _ = CFRunLoopRunInMode(kCFRunLoopDefaultMode, seconds, true);
+}
+
+// AXIsProcessTrusted() answers without ever asking. For a re-signed build
+// that answer is "no", and the silence is the actual defect: the caller
+// gets a refusal it cannot act on, and the user never learns that a grant
+// went stale. This variant passes kAXTrustedCheckOptionPrompt, which makes
+// the system raise its consent dialog (and deep-link the right pane) so the
+// missing grant is claimable instead of merely reported.
+pub fn axTrustAsk() bool {
+    if (AXIsProcessTrusted()) return true;
+    const pool = objc_autoreleasePoolPush();
+    defer objc_autoreleasePoolPop(pool);
+    var keys = [_]cf.CFTypeRef{kAXTrustedCheckOptionPrompt};
+    var vals = [_]cf.CFTypeRef{cf.kCFBooleanTrue};
+    const opts = cf.CFDictionaryCreate(
+        cf.kCFAllocatorDefault,
+        &keys,
+        &vals,
+        1,
+        &cf.kCFTypeDictionaryKeyCallBacks,
+        &cf.kCFTypeDictionaryValueCallBacks,
+    ) orelse return false;
+    defer cf.CFRelease(opts);
+    return AXIsProcessTrustedWithOptions(@ptrCast(@constCast(opts)));
+}
+
+// [DEBUG-koice-latency] Press-cycle timing. A `[KLAT]` line costs one write
+// to stderr, so marks stay cheap enough to leave in while chasing latency;
+// `dbg_press` gates the per-frame marks so a visible pump idling at 120fps
+// never floods the log. Microsecond resolution, monotonic clock.
+pub var dbg_press: bool = false;
+
+pub fn mark(tag: []const u8) void {
+    const us = @divTrunc(std.time.nanoTimestamp(), std.time.ns_per_us);
+    std.debug.print("[KLAT] {d} {s}\n", .{ us, tag });
 }
 
 // One drain of the app's pending NSEvent queue — sendEvent routes each
@@ -468,6 +505,29 @@ fn axWrap(ref: Id) *AxElement {
 ~proc ax.release|zig {
     cf.CFRelease(@ptrCast(element.ref));
     std.heap.page_allocator.destroy(element);
+}
+
+// Probe the Accessibility / Input-Monitoring grant. Cheap, silent, no
+// prompt — the shape a host wants at startup or in a health check.
+~pub tor ax.trust {}
+| trusted
+| denied
+
+~proc ax.trust|zig {
+    if (AXIsProcessTrusted()) return .{ .trusted = .{} };
+    return .{ .denied = .{} };
+}
+
+// Same probe, but asks the system to raise its consent dialog when the
+// grant is missing. Use this when the refusal would otherwise be invisible
+// to the person who can actually fix it.
+~pub tor ax.trust.prompt {}
+| trusted
+| denied
+
+~proc ax.trust.prompt|zig {
+    if (axTrustAsk()) return .{ .trusted = .{} };
+    return .{ .denied = .{} };
 }
 
 // ============================================================================
@@ -1229,6 +1289,7 @@ var mic_tail: usize = 0; // write pos
 var mic_rate: f64 = 0; // native input rate; output is always resampled to 16k
 var mic_render_err: i32 = 0;
 
+
 // SPSC ring: writer is CoreAudio's real-time thread (micInputCb), readers
 // are mic.read/level/dump on the main thread. head/tail MUST be atomic — a
 // torn update stalls the meter while audio flows and serves stale samples
@@ -1497,7 +1558,21 @@ fn micDrainResampled(max: i64, err_out: *i32) ?[]u8 {
 
 ~pub tor mic.resume { mic: *Mic<live> } -> i32
 ~proc mic.resume|zig {
-    return AudioOutputUnitStart(mic.unit);
+    mark("mic.resume.enter");
+    const st = AudioOutputUnitStart(mic.unit);
+    mark("mic.resume.exit");
+    return st;
+}
+
+// Drop everything captured so far, O(1) — no resample, no copy. When the
+// unit is left running between dictations the ring steadily fills with idle
+// ambient; a press has to start from silence instead of replaying the room,
+// and it must not pay a 480k-sample resample to do it.
+~pub tor mic.discard { mic: *Mic<live> }
+~proc mic.discard|zig {
+    _ = mic;
+    const tail = @atomicLoad(usize, &mic_tail, .acquire);
+    @atomicStore(usize, &mic_head, tail, .release);
 }
 
 // The last asynchronous AudioUnitRender refusal, or zero. Realtime callbacks
@@ -1563,6 +1638,85 @@ extern fn CGEventCreateKeyboardEvent(src: Id, keycode: u16, down: bool) Id;
 extern fn CGEventSetFlags(ev: Id, flags: u64) void;
 extern fn CGEventPost(tap: u32, ev: Id) void;
 
+// ----------------------------------------------------------------------------
+// history — the last few dictations, raw + cleaned.
+//
+// Fed back to the rewriter as real conversation turns (user = raw transcript,
+// assistant = what was pasted), never spliced into the prompt body. That shape
+// is what stops the model from re-emitting or "improving" text that is already
+// on the page: the previous dictations are completed turns it has already
+// answered, so its only open question is the new transcript. Baking the same
+// context into the system prompt instead invites the model to merge it in.
+// ----------------------------------------------------------------------------
+
+const HIST_SLOTS: usize = 2; // "the previous couple of lines"
+const HIST_MAX: usize = 400; // per-field cap; bounds prompt growth
+
+var hist_raw: [HIST_SLOTS][HIST_MAX]u8 = undefined;
+var hist_raw_len = [_]usize{0} ** HIST_SLOTS;
+var hist_clean: [HIST_SLOTS][HIST_MAX]u8 = undefined;
+var hist_clean_len = [_]usize{0} ** HIST_SLOTS;
+var hist_next: usize = 0; // slot the next dictation lands in
+var hist_count: usize = 0; // saturates at HIST_SLOTS
+
+fn histCopy(dst: []u8, src: []const u8) usize {
+    const n = @min(dst.len, src.len);
+    @memcpy(dst[0..n], src[0..n]);
+    return n;
+}
+
+// Append one finished dictation. Call only after the paste was accepted — the
+// history is "what is already on the page", not "what we hoped to put there".
+~pub tor history.push { raw: string, clean: string }
+~proc history.push|zig {
+    const s = hist_next;
+    hist_raw_len[s] = histCopy(&hist_raw[s], raw);
+    hist_clean_len[s] = histCopy(&hist_clean[s], clean);
+    hist_next = (hist_next + 1) % HIST_SLOTS;
+    if (hist_count < HIST_SLOTS) hist_count += 1;
+}
+
+fn histEscape(w: anytype, s: []const u8) void {
+    for (s) |ch| {
+        switch (ch) {
+            '"' => w.writeAll("\\\"") catch unreachable,
+            '\\' => w.writeAll("\\\\") catch unreachable,
+            '\n' => w.writeAll("\\n") catch unreachable,
+            '\r' => w.writeAll("\\r") catch unreachable,
+            '\t' => w.writeAll("\\t") catch unreachable,
+            else => {
+                if (ch < 0x20) w.print("\\u{x:0>4}", .{ch}) catch unreachable
+                else w.writeByte(ch) catch unreachable;
+            },
+        }
+    }
+}
+
+// The history as a JSON array of chat messages, oldest first: "[]" when empty.
+// Spliced verbatim into the request between the system prompt and the new turn.
+~pub tor history.messages {}
+| ok string<std/io:allocated!>
+| err string
+
+~proc history.messages|zig {
+    const alloc = koru_allocator();
+    var buf = std.ArrayList(u8).initCapacity(alloc, 256) catch return .{ .err = "host: OOM" };
+    const w = buf.writer(alloc);
+    w.writeAll("[") catch return .{ .err = "host: OOM" };
+    var i: usize = 0;
+    while (i < hist_count) : (i += 1) {
+        const slot = (hist_next + HIST_SLOTS - hist_count + i) % HIST_SLOTS;
+        if (i > 0) w.writeAll(",") catch return .{ .err = "host: OOM" };
+        w.writeAll("{\"role\":\"user\",\"content\":\"") catch return .{ .err = "host: OOM" };
+        histEscape(w, hist_raw[slot][0..hist_raw_len[slot]]);
+        w.writeAll("\"},{\"role\":\"assistant\",\"content\":\"") catch return .{ .err = "host: OOM" };
+        histEscape(w, hist_clean[slot][0..hist_clean_len[slot]]);
+        w.writeAll("\"}") catch return .{ .err = "host: OOM" };
+    }
+    w.writeAll("]") catch return .{ .err = "host: OOM" };
+    return .{ .ok = buf.toOwnedSlice(alloc) catch return .{ .err = "host: OOM" } };
+}
+
 // Write `text` to the clipboard, then post Cmd+V at the focused app.
 // The previous clipboard is NOT restored — full typed-content restore is
 // a later verb; today the clipboard ends holding the transcript.
@@ -1570,11 +1724,88 @@ extern fn CGEventPost(tap: u32, ev: Id) void;
 | ok
 | err string
 
+// ----------------------------------------------------------------------------
+// Clipboard restore. Dictation borrows the pasteboard for one Cmd+V and then
+// hands it back: whatever the user had copied should still be there
+// afterwards. The snapshot copies every item and every type, not just plain
+// text, so images, file promises, and rich text survive a dictation intact.
+//
+// The restore is deferred, never immediate. The target app reads the
+// pasteboard only after the posted Cmd+V is delivered, which is after this
+// proc has returned — overwriting it here would race the paste and put the
+// OLD content on the page. `housekeeping` (driven by the frames pump, which
+// keeps running while the pill is hidden) performs it once the delay is up.
+// ----------------------------------------------------------------------------
+
+const PASTE_RESTORE_DELAY_NS: i128 = 300 * std.time.ns_per_ms;
+
+var paste_saved: Id = null; // retained NSArray of NSPasteboardItem copies
+var paste_restore_at: i128 = 0;
+
+fn pasteSnapshot() Id {
+    const pb = send(Id, cls("NSPasteboard"), sel("generalPasteboard"));
+    const items = send(Id, pb, sel("pasteboardItems"));
+    if (items == null) return null;
+    const n = send(usize, items, sel("count"));
+    const arr = send(Id, cls("NSMutableArray"), sel("array"));
+    if (arr == null) return null;
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const it = send1(Id, usize, items, sel("objectAtIndex:"), i);
+        if (it == null) continue;
+        const types = send(Id, it, sel("types"));
+        if (types == null) continue;
+        const tn = send(usize, types, sel("count"));
+        if (tn == 0) continue;
+        const copy = send(Id, send(Id, cls("NSPasteboardItem"), sel("alloc")), sel("init"));
+        if (copy == null) continue;
+        var j: usize = 0;
+        while (j < tn) : (j += 1) {
+            const ty = send1(Id, usize, types, sel("objectAtIndex:"), j);
+            if (ty == null) continue;
+            const data = send1(Id, Id, it, sel("dataForType:"), ty);
+            if (data != null) send2(void, Id, Id, copy, sel("setData:forType:"), data, ty);
+        }
+        send1(void, Id, arr, sel("addObject:"), copy);
+        send(void, copy, sel("release"));
+    }
+    return send(Id, arr, sel("retain"));
+}
+
+fn pasteRestoreNow() void {
+    const saved = paste_saved;
+    paste_saved = null;
+    if (saved == null) return;
+    const pool = objc_autoreleasePoolPush();
+    defer objc_autoreleasePoolPop(pool);
+    const pb = send(Id, cls("NSPasteboard"), sel("generalPasteboard"));
+    send(void, pb, sel("clearContents"));
+    send1(void, Id, pb, sel("writeObjects:"), saved);
+    send(void, saved, sel("release"));
+}
+
+// Runs once per frames-pump iteration, visible or hidden. Cheap when idle:
+// one pointer test when no restore is pending.
+pub fn housekeeping() void {
+    if (paste_saved == null) return;
+    if (std.time.nanoTimestamp() < paste_restore_at) return;
+    pasteRestoreNow();
+}
+
 fn pasteTextProc(text: []const u8) ?[]const u8 {
     const pool = objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
-    if (!AXIsProcessTrusted()) return "host: accessibility/input-monitoring denied";
+    if (!AXIsProcessTrusted()) {
+        // Ask instead of only refusing: without the prompt nothing visible
+        // happens and the transcript dies at the cursor with no path back.
+        _ = axTrustAsk();
+        return "host: accessibility denied — approve KOICE in System Settings > Privacy & Security > Accessibility";
+    }
     const pb = send(Id, cls("NSPasteboard"), sel("generalPasteboard"));
+    // Snapshot once per borrowed window: if a restore is already pending we
+    // still hold the user's real clipboard, and re-snapshotting would save the
+    // previous transcript instead.
+    if (paste_saved == null) paste_saved = pasteSnapshot();
     send(void, pb, sel("clearContents"));
     const zbuf = std.heap.page_allocator.allocSentinel(u8, text.len, 0) catch @panic("host: OOM");
     defer std.heap.page_allocator.free(zbuf);
@@ -1584,7 +1815,12 @@ fn pasteTextProc(text: []const u8) ?[]const u8 {
     const wrote = send2(bool, Id, Id, pb, sel("setString:forType:"), @as(Id, @ptrCast(@constCast(val))), @as(Id, @ptrCast(@constCast(typ))));
     cf.CFRelease(@ptrCast(val));
     cf.CFRelease(@ptrCast(typ));
-    if (!wrote) return "host: pasteboard refused the string";
+    if (!wrote) {
+        // The pasteboard was cleared but never written: put the user's
+        // clipboard back rather than leaving it empty.
+        pasteRestoreNow();
+        return "host: pasteboard refused the string";
+    }
     const kd = CGEventCreateKeyboardEvent(null, 9, true); // 'v'
     const ku = CGEventCreateKeyboardEvent(null, 9, false);
     if (kd == null or ku == null) return "host: CGEventCreateKeyboardEvent returned null";
@@ -1594,11 +1830,38 @@ fn pasteTextProc(text: []const u8) ?[]const u8 {
     CGEventPost(0, ku);
     cf.CFRelease(kd);
     cf.CFRelease(ku);
+    // Hand the clipboard back once the target app has read it.
+    paste_restore_at = std.time.nanoTimestamp() + PASTE_RESTORE_DELAY_NS;
     return null;
 }
 
 ~proc paste.text|zig {
+    mark("paste.text.enter");
     if (pasteTextProc(text)) |e| return .{ .err = e };
+    mark("paste.text.exit");
+    return .{ .ok = .{} };
+}
+
+// Paste a dictated run, guaranteeing it ends in a single space. Consecutive
+// dictations otherwise fuse into one word ("...next Tuesday" + "Send the..."
+// -> "next TuesdaySend the..."), because the transcript carries no separator
+// and the cursor has none. Text that already ends in whitespace is passed
+// through untouched, and empty text pastes nothing.
+~pub tor paste.spaced { text: string<*> }
+| ok
+| err string
+
+~proc paste.spaced|zig {
+    if (text.len == 0) return .{ .ok = .{} };
+    if (std.ascii.isWhitespace(text[text.len - 1])) {
+        if (pasteTextProc(text)) |e| return .{ .err = e };
+        return .{ .ok = .{} };
+    }
+    const buf = std.heap.page_allocator.alloc(u8, text.len + 1) catch return .{ .err = "host: OOM" };
+    defer std.heap.page_allocator.free(buf);
+    @memcpy(buf[0..text.len], text);
+    buf[text.len] = ' ';
+    if (pasteTextProc(buf)) |e| return .{ .err = e };
     return .{ .ok = .{} };
 }
 
