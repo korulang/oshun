@@ -2531,7 +2531,13 @@ fn overlayOrigin(width: f64, height: f64) NSPoint {
             $mod.dumpDrawable(drawable, win);
         }
 
-        $mod.std.Thread.sleep(8 * $mod.std.time.ns_per_ms);
+        // No pump sleep: nextDrawable's drawable-pool backpressure IS the
+        // pacer. It blocks until the compositor frees a drawable, which is
+        // vsync-locked pacing for free — measured 8.4ms/frame empty body
+        // (~119fps) and ~11.3ms/frame with a real rive body (~88fps) on
+        // 120Hz ProMotion, vs ~26.7ms/frame (~37fps) under the old fixed
+        // 8ms Thread.sleep. A fixed sleep can only ever be wrong on one
+        // side of the display's rate; the pool knows the rate.
     }
     return .{ .done = win };
 }
@@ -2684,10 +2690,11 @@ pub const Surface = struct {
 }
 
 // One headless frame — the `frames` per-frame block minus drawable, present,
-// and the 16ms pump sleep: build the pass on s.tex, hand `! frame` a live
-// encoder, flush, end, commit. The command buffer is retained in s.last so
-// offscreen.wait can read GPU timestamps; nothing waits here — a benchmark
-// measures encode (CPU) and wait (GPU) as separate laps.
+// and pacing (nextDrawable backpressure has no headless analog): build the
+// pass on s.tex, hand `! frame` a live encoder, flush, end, commit. The
+// command buffer is retained in s.last so offscreen.wait can read GPU
+// timestamps; nothing waits here — a benchmark measures encode (CPU) and
+// wait (GPU) as separate laps.
 ~pub tor offscreen.frame { s: *Surface<ready> }
 ! frame *Frame<frame!>
 | done i64
