@@ -201,8 +201,8 @@ const msl_src: [:0]const u8 =
     \\// with optional border (kind 0), an atlas glyph (kind 1 — R8 coverage
     \\// sampled at uv), a Gaussian-blurred shadow box (kind 2), an
     \\// image-atlas rect (kind 3 — RGBA sampled at uv, tinted by color),
-    \\// a liquid-glass pane (kind 5 — bezel-lens refraction of the
-    \\// image-atlas backdrop beneath it), a frosted-glass pane
+    \\// a liquid-glass pane (kind 5 — glisse bezel-lens optics over the
+    \\// captured scene), a frosted-glass pane
     \\// (kind 6 — ground-glass scatter of the captured scene texture),
     \\// a stroked quadratic Bézier (kind 7 — uv/silk carry the three
     \\// control points, border_width the stroke width), or a two-stop
@@ -223,14 +223,16 @@ const msl_src: [:0]const u8 =
     \\    float border_width;   // blur sigma for kind 2
     \\    float kind;
     \\    float clip_round;     // corners * 4096 + radius, 0 = square clip
-    \\    float4 silk;          // kind 5: bezel width, refract depth (both in
-    \\                          // points), rim-light width, aberration frac
+    \\    float4 silk;          // kind 5: bezel width, bend depth, frost blur
+    \\                          // deviation (all in points), chroma split
     \\                          // kind 6: scatter radius, rim-chamfer width
     \\                          // (both in points), grain sparkle, milk density
     \\    float4 cm_rect;       // clip.push.path mask: device x0,y0,x1,y1
     \\    float4 cm_uv;         // mask's uv window in the paths atlas
     \\    float4 cm_misc;       // x != 0 → sample the mask into clip_cover
     \\};
+    \\// kind 5 also reads border_color: x = rim-light intensity,
+    \\// y = saturation (kinds that draw fills own it instead).
     \\struct InstOut {
     \\    float4 pos [[position]];
     \\    float2 local;
@@ -325,24 +327,30 @@ const msl_src: [:0]const u8 =
     \\static float silk_hash(float2 p) {
     \\    return fract(sin(dot(p, float2(127.1, 311.7))) * 43758.5453);
     \\}
-    \\// Liquid glass — bezel-lens optics ported from nanoui's glass.metal
-    \\// (MIT, github.com/justrach/nanoui), the documented sibling of silk.
-    \\// glass_lens maps depth-under-edge t in [0,bezel) to a refraction
-    \\// slope: 0 at the bezel's inner boundary and steepening toward the
-    \\// pane's rim, the profile of a real lens edge. glass_normal is the
-    \\// rounded box's inward-ring direction field — where the bezel's
-    \\// surface faces, which aims both the bend and the rim light.
-    \\static float glass_lens(float t, float bezel) {
-    \\    if (bezel <= 0.0 || t >= bezel) return 0.0;
-    \\    float u = 1.0 - max(t, 0.0) / bezel;
-    \\    float v = 1.0 - u * u * u * u;
-    \\    float a = sqrt(v * sqrt(v));
-    \\    float b = u * u * u;
-    \\    float n = sqrt(a * a + b * b);
-    \\    float s = b / n, c = a / n;
-    \\    float st = s / 1.5;
-    \\    float ct = sqrt(1.0 - st * st);
-    \\    return (s * ct - c * st) / (c * ct + s * st) / 1.1180340;
+    \\// glisse's media() — github.com/0kzh/glisse src/internal/optics.ts
+    \\// (MIT): the captured scene at a pane-local point `lp`, read as
+    \\// softly as `mip` asks. Under half a level it's a straight lod
+    \\// read; beyond, the nine-tap Gaussian one step finer keeps coarse
+    \\// reads smooth and unbanded. glass_normal is the rounded box's
+    \\// inward-ring direction field — where the bezel's surface faces,
+    \\// which aims both the bend and the rim light (kind 6 reuses it).
+    \\static float3 glass_under(texture2d<float> scene, float2 rect_xy, float2 fvp,
+    \\                        float2 lp, float mip) {
+    \\    constexpr sampler gs(filter::linear, mip_filter::linear, address::clamp_to_edge);
+    \\    float2 suv = (rect_xy + lp) / fvp;
+    \\    if (mip < 0.5) return scene.sample(gs, suv, level(mip)).rgb;
+    \\    float finer = max(mip - 1.0, 0.0);
+    \\    float2 texel = exp2(finer) / float2(float(scene.get_width()), float(scene.get_height()));
+    \\    float3 sum = scene.sample(gs, suv, level(finer)).rgb * 4.0;
+    \\    sum += (scene.sample(gs, suv + float2(texel.x, 0.0), level(finer)).rgb +
+    \\            scene.sample(gs, suv - float2(texel.x, 0.0), level(finer)).rgb +
+    \\            scene.sample(gs, suv + float2(0.0, texel.y), level(finer)).rgb +
+    \\            scene.sample(gs, suv - float2(0.0, texel.y), level(finer)).rgb) * 2.0;
+    \\    sum += scene.sample(gs, suv + texel, level(finer)).rgb +
+    \\           scene.sample(gs, suv - texel, level(finer)).rgb +
+    \\           scene.sample(gs, suv + float2(texel.x, -texel.y), level(finer)).rgb +
+    \\           scene.sample(gs, suv + float2(-texel.x, texel.y), level(finer)).rgb;
+    \\    return sum / 16.0;
     \\}
     \\static float2 glass_normal(float2 q, float2 h, float radius) {
     \\    float r = min(radius * 1.5, min(h.x, h.y));
@@ -417,45 +425,80 @@ const msl_src: [:0]const u8 =
     \\        return c * i.color * clip_cover;
     \\    }
     \\    if (i.kind == 5.0) {
-    \\        // Liquid glass — the pane refracts the image-atlas backdrop
-    \\        // beneath it, after nanoui's fs_glass. i.uv is the pane's own
-    \\        // rect mapped into the backdrop image's atlas window, so in.uv
-    \\        // is the atlas coordinate of the scene pixel under this
-    \\        // fragment; the bezel lens displaces the sample toward the
-    \\        // rim. silk: bezel width and refract depth (points of shift),
-    \\        // rim-light width, chromatic aberration fraction. i.color is
-    \\        // the glass's body tint (a = tint strength, not opacity).
-    \\        constexpr sampler gs(filter::linear, address::clamp_to_edge);
-    \\        float t = max(-d, 0.0); // depth inside the pane's edge
-    \\        float bezel = i.silk.x;
-    \\        float rimw = i.silk.z;
-    \\        float2 n = float2(0.0);
-    \\        if (t < bezel || t < 3.0 * rimw) n = glass_normal(p, half_size, r);
-    \\        float mag = 0.0;
-    \\        if (t < bezel) mag = i.silk.y * glass_lens(t, bezel);
-    \\        // Points -> uv: the pane maps 1:1 into its atlas window.
-    \\        float2 pt2uv = (i.uv.zw - i.uv.xy) / max(i.rect.zw, float2(1.0));
-    \\        float2 off = -n * mag * pt2uv;
-    \\        // Chromatic aberration: red fringes past green, blue inside.
-    \\        float ab = i.silk.w;
-    \\        float4 cr = images.sample(gs, in.uv + off * (1.0 + ab));
-    \\        float4 cg = images.sample(gs, in.uv + off);
-    \\        float4 cb = images.sample(gs, in.uv + off * (1.0 - ab));
-    \\        // BGRA-premultiplied atlas — straighten before compositing.
-    \\        cr.rgb /= max(cr.a, 1e-5);
-    \\        cg.rgb /= max(cg.a, 1e-5);
-    \\        cb.rgb /= max(cb.a, 1e-5);
-    \\        float3 c = float3(cr.r, cg.g, cb.b);
-    \\        c += (i.color.rgb - c) * i.color.a;
-    \\        // Rim light: a Gaussian band under the rim, brightest where
-    \\        // the bezel faces up or down (light from above and below).
-    \\        if (t < 3.0 * rimw) {
-    \\            float rr = t / max(rimw, 0.001);
-    \\            c += (abs(n.y) - c) * (0.35 * exp(-rr * rr));
+    \\        // Liquid glass — glisse's whole-face optics (MIT,
+    \\        // github.com/0kzh/glisse src/internal/optics.ts) over the
+    \\        // CAPTURED scene: the bezel lens bends the real framebuffer
+    \\        // beneath the pane, each colour a little further than the
+    \\        // last, frost reads the mip chain at a computed level, then
+    \\        // saturation, tint and the measured iOS rim light finish it.
+    \\        // Requires draw.capture earlier in the frame — the pane
+    \\        // refracts texture(2), not an atlas stand-in.
+    \\        //   silk.x = bezel width, silk.y = bend (points of shift),
+    \\        //   silk.z = frost blur deviation, silk.w = chroma split
+    \\        //   border_color.x = rim-light intensity, .y = saturation
+    \\        //   i.color = tint rgb, a = tint strength (not opacity)
+    \\        float2 half_size = i.rect.zw * 0.5;
+    \\        float2 point = in.local;
+    \\        float2 from = point - half_size;
+    \\        float radius = min(i.radius, min(half_size.x, half_size.y));
+    \\        float bezel = max(i.silk.x, 0.001);
+    \\        // Scene texels per point — the render target's backing scale.
+    \\        float px_per_pt = float(scene.get_width()) / max(fvp.x, 1.0);
+    \\        float finest = log2(max(px_per_pt, 1e-3));
+    \\        float soft = log2(max(1.0, 2.5 * i.silk.z * px_per_pt));
+    \\        // The way in from the rim, turned smoothly round each corner:
+    \\        // a rim whose corners are at least as round as the bezel is wide.
+    \\        float turn = min(max(radius, bezel), min(half_size.x, half_size.y));
+    \\        float2 rc = abs(from) - half_size + turn;
+    \\        float2 inward = rc.x > 0.0 && rc.y > 0.0
+    \\            ? sign(from) * normalize(rc)
+    \\            : rc.x > rc.y ? float2(sign(from.x), 0.0) : float2(0.0, sign(from.y));
+    \\        float xe = clamp(-d / bezel, 0.0, 1.0);
+    \\        float pull = i.silk.y * (1.0 - sqrt((2.0 - xe) * xe));
+    \\        float2 base = point - inward * pull;
+    \\        float2 spread = inward * pull * i.silk.w;
+    \\        float mip = max(0.0, finest + soft);
+    \\        float3 shown;
+    \\        if (dot(spread, spread) < 0.04) {
+    \\            shown = glass_under(scene, i.rect.xy, fvp, base, mip);
+    \\        } else {
+    \\            // Read as softly as the readings are apart, so the colours
+    \\            // run into each other and don't band.
+    \\            float spread_px = length(spread) * px_per_pt;
+    \\            float wide = max(mip, finest + log2(max(spread_px / 3.0, 1.0)));
+    \\            float3 a = glass_under(scene, i.rect.xy, fvp, base + spread, wide);
+    \\            float3 b = glass_under(scene, i.rect.xy, fvp, base + spread * 0.6667, wide);
+    \\            float3 c = glass_under(scene, i.rect.xy, fvp, base + spread * 0.3333, wide);
+    \\            float3 mid = glass_under(scene, i.rect.xy, fvp, base, wide);
+    \\            float3 e = glass_under(scene, i.rect.xy, fvp, base - spread * 0.3333, wide);
+    \\            float3 g2 = glass_under(scene, i.rect.xy, fvp, base - spread * 0.6667, wide);
+    \\            float3 h = glass_under(scene, i.rect.xy, fvp, base - spread, wide);
+    \\            shown = float3(
+    \\                (a.r + b.r * 0.6667 + c.r * 0.3333) * 0.5,
+    \\                (b.g * 0.3333 + c.g * 0.6667 + mid.g + e.g * 0.6667 + g2.g * 0.3333) / 3.0,
+    \\                (e.b * 0.3333 + g2.b * 0.6667 + h.b) * 0.5);
+    \\        }
+    \\        // gain stays 1.0 — glisse's default; saturation then tint as
+    \\        // the system's foreground pass finishes them.
+    \\        float grey = dot(shown, float3(0.2126, 0.7152, 0.0722));
+    \\        shown = clamp(mix(float3(grey), shown, i.border_color.y), 0.0, 1.0);
+    \\        shown = shown * (1.0 - i.color.a) + i.color.rgb * i.color.a;
+    \\        // The rim catches the light as the system's key and fill
+    \\        // highlights do: a fine line along the edge and a soft glow
+    \\        // inside it, brightest where they face the light from the upper
+    \\        // left and, less, its echo from the lower right.
+    \\        float3 light = float3(1.5, i.border_color.x, max(1.5, 0.07 * min(i.rect.z, i.rect.w)));
+    \\        if (light.y > 0.0) {
+    \\            float line = clamp(1.0 + d / light.x, 0.0, 1.0);
+    \\            float glow = clamp(1.0 + d / light.z, 0.0, 1.0);
+    \\            float key = clamp(dot(inward, float2(-0.7071, -0.7071)), 0.0, 1.0);
+    \\            float fill = clamp(dot(inward, float2(0.7071, 0.7071)), 0.0, 1.0);
+    \\            float lit = light.y * (0.3 + 0.7 * max(key, 0.6 * fill)) * max(line * line, 0.45 * glow * glow);
+    \\            shown = shown * (1.0 - lit) + lit;
     \\        }
     \\        float gaa = max(fwidth(d), 0.0001) * 0.5;
     \\        float gcov = 1.0 - smoothstep(-gaa, gaa, d);
-    \\        return float4(c, gcov) * clip_cover;
+    \\        return float4(shown, gcov) * clip_cover;
     \\    }
     \\    if (i.kind == 6.0) {
     \\        // Frosted glass — ground-glass scatter over the CAPTURED scene
@@ -2951,42 +2994,33 @@ pub const Surface = struct {
     });
 }
 
-// Liquid glass — a pane that refracts the image-atlas backdrop beneath
-// it (nanoui's glass.metal optics, instanced). `tex` + `bx,by,bw,bh`
-// describe the backdrop: the image handle and the rect it was drawn at —
-// the pane's own rect maps through that same draw into atlas uv, which
-// the instance's uv field carries and the bezel lens displaces. `bezel`
-// is the bending ring's width in points, `refract` its depth (max shift
-// in points), `rim` the edge light's width, `aberr` the chromatic fringe
-// fraction. r,g,b,a is the glass's body tint (a = tint strength).
-// The backdrop must be drawn first and fully cover the pane.
-~pub tor draw.glass { f: *Frame<frame>, x: f64, y: f64, w: f64, h: f64, radius: f64, tex: i64, bx: f64, by: f64, bw: f64, bh: f64, bezel: f64, refract: f64, rim: f64, aberr: f64, r: f64, g: f64, b: f64, a: f64 }
+// Liquid glass — a pane that refracts the CAPTURED scene beneath it,
+// after glisse's whole-face optics (MIT, github.com/0kzh/glisse
+// src/internal/optics.ts): the bezel lens bends the real framebuffer —
+// silk, text, images — each colour a little further than the last,
+// frost reads the scene's mip chain at a computed level, and saturation,
+// tint and the measured iOS rim light finish it. Requires draw.capture
+// earlier in the same frame — without a captured scene there is nothing
+// to bend. `bezel` is the bending ring's width in points, `refract` its
+// depth (max shift in points), `rim` the rim light's intensity (0..1),
+// `aberr` the chromatic split fraction, `frost` the blur deviation in
+// points (0 = clear), `sat` the saturation (1.5 is the glassy default).
+// r,g,b,a is the glass's body tint (a = tint strength, not opacity).
+~pub tor draw.glass { f: *Frame<frame>, x: f64, y: f64, w: f64, h: f64, radius: f64, bezel: f64, refract: f64, rim: f64, aberr: f64, frost: f64, sat: f64, r: f64, g: f64, b: f64, a: f64 }
 
 ~proc draw.glass|zig {
-    const handle: u32 = @intCast(tex);
-    if (handle == 0 or handle > decoded_images.items.len) @panic("metal: draw.glass with an invalid image handle");
-    const img = decoded_images.items[handle - 1];
-    if (!img.live) return;
-    const uv = f.images.slot(handle, img) orelse return; // shelf full — draws one frame late
-    if (bw <= 0 or bh <= 0) return;
-    // The pane's rect -> the atlas window of the backdrop beneath it:
-    // the same affine map the kind-3 image draw applied (world rect ->
-    // image uv), so fragment uv lands on the pixel under the fragment.
-    const su: f32 = (uv[2] - uv[0]) / @as(f32, @floatCast(bw));
-    const sv: f32 = (uv[3] - uv[1]) / @as(f32, @floatCast(bh));
-    const u_lo: f32 = uv[0] + @as(f32, @floatCast(x - bx)) * su;
-    const v_lo: f32 = uv[1] + @as(f32, @floatCast(y - by)) * sv;
+    if (!f.captured) @panic("metal: draw.glass needs draw.capture earlier in the frame — the pane refracts the captured scene");
     instPush(f, .{
         .rect = .{ @floatCast(x), @floatCast(y), @floatCast(w), @floatCast(h) },
         .color = .{ @floatCast(r), @floatCast(g), @floatCast(b), @floatCast(a) },
-        .border_color = .{ 0, 0, 0, 0 },
-        .uv = .{ u_lo, v_lo, u_lo + @as(f32, @floatCast(w)) * su, v_lo + @as(f32, @floatCast(h)) * sv },
+        .border_color = .{ @floatCast(rim), @floatCast(sat), 0, 0 },
+        .uv = .{ 0, 0, 0, 0 },
         .clip = curClip(f),
         .radius = @floatCast(radius),
         .border_width = 0,
         .kind = inst_glass,
         .clip_round = clipRound(f),
-        .silk = .{ @floatCast(bezel), @floatCast(refract), @floatCast(rim), @floatCast(aberr) },
+        .silk = .{ @floatCast(bezel), @floatCast(refract), @floatCast(frost), @floatCast(aberr) },
     });
 }
 
@@ -3018,7 +3052,7 @@ pub const Surface = struct {
             cls("MTLTextureDescriptor"),
             sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),
             80, // same BGRA8Unorm the layer/surface targets
-            tw, th, false,
+            tw, th, true, // mipmapped — draw.glass's frost reads the chain
         );
         send1(void, u64, tdesc, sel("setUsage:"), 1 | 2); // ShaderRead | ShaderWrite (blit dst)
         send1(void, u64, tdesc, sel("setStorageMode:"), 2); // Private
@@ -3032,6 +3066,7 @@ pub const Surface = struct {
     if (__dbg) $mod.H.mark(if (__alloced) "capture.alloc" else "capture.reuse");
     const blit = send(Id, f.cmd, sel("blitCommandEncoder"));
     send2(void, Id, Id, blit, sel("copyFromTexture:toTexture:"), f.target, st);
+    send1(void, Id, blit, sel("generateMipmapsForTexture:"), st);
     send(void, blit, sel("endEncoding"));
     const rdesc = send(Id, cls("MTLRenderPassDescriptor"), sel("renderPassDescriptor"));
     const ratts = send(Id, rdesc, sel("colorAttachments"));
@@ -3091,7 +3126,7 @@ pub const Surface = struct {
             cls("MTLTextureDescriptor"),
             sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),
             80,
-            tw, th, false,
+            tw, th, true, // mipmapped — same texture draw.capture fills
         );
         send1(void, u64, tdesc, sel("setUsage:"), 1 | 2);
         send1(void, u64, tdesc, sel("setStorageMode:"), 2);
@@ -3101,6 +3136,7 @@ pub const Surface = struct {
     }
     const blit = send(Id, f.cmd, sel("blitCommandEncoder"));
     send2(void, Id, Id, blit, sel("copyFromTexture:toTexture:"), f.target, st);
+    send1(void, Id, blit, sel("generateMipmapsForTexture:"), st);
     send(void, blit, sel("endEncoding"));
     const rdesc = send(Id, cls("MTLRenderPassDescriptor"), sel("renderPassDescriptor"));
     const ratts = send(Id, rdesc, sel("colorAttachments"));
