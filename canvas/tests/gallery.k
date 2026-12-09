@@ -285,6 +285,9 @@ oshun:component(seed, spec) {
                             |> std/store:insert(entries) { tx: "term", sub: "ghostty-vt — a live session in a card", tork: 10 }
                                                                 | row ts |> std/store:stored { world.termsel: ts }
                                     |> std/store:insert(entries) { tx: "aurora", sub: "ui moments — dark aurora composition", tork: 18 }
+                                    |> std/store:insert(entries) { tx: "rive-list2", sub: ".riv — component_list_2 Main, static layout", tork: 19 }
+                                    |> std/store:insert(entries) { tx: "rive-conv", sub: ".riv — data_converter_to_number main", tork: 20 }
+                                    |> std/store:insert(entries) { tx: "rive-joy", sub: ".riv — joystick databound keyframe, animates", tork: 21 }
                                         | row _ |> std/store:insert(asegs) { id: 0, x0: 690.0, y0: 324.0, mx: 410.0, my: 334.0, x1: 214.0, y1: 364.0 }
                                             | row _ |> std/store:insert(asegs) { id: 1, x0: 214.0, y0: 364.0, mx: 830.0, my: 362.0, x1: 748.0, y1: 266.0 }
                                                 | row _ |> std/store:insert(asegs) { id: 2, x0: 748.0, y0: 266.0, mx: 610.0, my: 112.0, x1: 404.0, y1: 58.0 }
@@ -416,6 +419,25 @@ oshun:component(seed, spec) {
                                 |> std/store:stored { world.sel: aid }
                     |> if (world.frame == 51 and world.live == 0)
                         | then |> libs/canvas:window.snap(path: "/tmp/gallery_pick_aurora.bmp")
+                    // the rive herd — select each new .riv entry by tork, snap
+                    |> if (world.frame == 54 and world.live == 0)
+                        | then |> std/store:query(entries)
+                            ! query { [row]r19, [id]r19id } when r19.tork == 19
+                                |> std/store:stored { world.sel: r19id }
+                    |> if (world.frame == 59 and world.live == 0)
+                        | then |> libs/canvas:window.snap(path: "/tmp/gallery_pick_rive_list2.bmp")
+                    |> if (world.frame == 60 and world.live == 0)
+                        | then |> std/store:query(entries)
+                            ! query { [row]r20, [id]r20id } when r20.tork == 20
+                                |> std/store:stored { world.sel: r20id }
+                    |> if (world.frame == 64 and world.live == 0)
+                        | then |> libs/canvas:window.snap(path: "/tmp/gallery_pick_rive_conv.bmp")
+                    |> if (world.frame == 65 and world.live == 0)
+                        | then |> std/store:query(entries)
+                            ! query { [row]r21, [id]r21id } when r21.tork == 21
+                                |> std/store:stored { world.sel: r21id }
+                    |> if (world.frame == 69 and world.live == 0)
+                        | then |> libs/canvas:window.snap(path: "/tmp/gallery_pick_rive_joy.bmp")
                     // EMIT — blind over view. el.clip carries no eid, so
                     // clip cmds are discriminated by DFS emission order:
                     // clip 0 is the sidebar list, clip 1 the stage.
@@ -568,6 +590,12 @@ oshun:component(seed, spec) {
                                 | then |> libs/components/reference_widgets:reference-flight(win: w, f, world.face, x: (fworld.sx0 + fworld.sx1) / 2.0 - 300.0, y: fworld.sy0 + 140.0, s: 1.5)
                             |> if (se.tork == 17)
                                 | then |> libs/components/rive_card:rive-card(f, path: "/Users/larsde/src/oshun/canvas/tests/assets/component_list_follow_path.riv", ab: 18, fr: world.frame, x: (fworld.sx0 + fworld.sx1) / 2.0 - 160.0, y: fworld.sy0 + 60.0, w: 320.0, h: 320.0)
+                            |> if (se.tork == 19)
+                                | then |> libs/components/rive_card:rive-card(f, path: "canvas/tests/assets/rive/component_list_2.riv", ab: 15, fr: world.frame, x: (fworld.sx0 + fworld.sx1) / 2.0 - 160.0, y: fworld.sy0 + 60.0, w: 320.0, h: 320.0)
+                            |> if (se.tork == 20)
+                                | then |> libs/components/rive_card:rive-card(f, path: "canvas/tests/assets/rive/data_converter_to_number.riv", ab: 29, fr: world.frame, x: (fworld.sx0 + fworld.sx1) / 2.0 - 160.0, y: fworld.sy0 + 60.0, w: 320.0, h: 320.0)
+                            |> if (se.tork == 21)
+                                | then |> libs/components/rive_card:rive-card(f, path: "canvas/tests/assets/rive/joystick_databound_keyframe_test.riv", ab: 11, fr: world.frame, x: (fworld.sx0 + fworld.sx1) / 2.0 - 160.0, y: fworld.sy0 + 60.0, w: 320.0, h: 320.0)
                     // THE FLIGHT — the clicked row's pill travels to the
                     // header slot; its fill dissolves into bare text.
                     |> if (world.fu >= 0 and fworld.ft < 1.0)
