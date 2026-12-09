@@ -1245,6 +1245,86 @@ pub const Hotkey = struct { slot: usize };
 }
 
 // ============================================================================
+// Modifier chords — Carbon can't express modifier-only combos (fn/globe).
+// A short NSTimer polls +[NSEvent pressedModifiers] and edge-detects the
+// required mask; edges push the same HotkeyData the Carbon path emits, so
+// `! hotkey` arms see no new event kind. `key` is 0 — a chord is not a
+// key; `mods` carries the live NSEventModifierFlags at the edge. mask is
+// NSEventModifierFlags bits: caps 0x10000, shift 0x20000, control 0x40000,
+// option 0x80000, command 0x100000, fn 0x800000. Extra held modifiers do
+// not break the chord. One chord at a time — the last watch wins.
+// ============================================================================
+
+pub const Chord = struct { mask: u64 };
+
+var chord_mask: u64 = 0;
+var chord_active: bool = false;
+var chord_timer: ?Id = null;
+var chord_target: ?Id = null;
+
+fn impChordTick(_recv: Id, _s: SEL, timer: Id) callconv(.c) void {
+    _ = _recv;
+    _ = _s;
+    const mods = send(u64, cls("NSEvent"), sel("modifierFlags"));
+    const active = chord_mask != 0 and (mods & chord_mask) == chord_mask;
+    if (active != chord_active) {
+        chord_active = active;
+        pushHotkey(.{ .key = 0, .mods = @bitCast(mods), .down = if (active) 1 else 0 });
+    }
+    if (chord_mask == 0) {
+        send(void, timer, sel("invalidate"));
+        chord_timer = null;
+        chord_active = false;
+    }
+}
+
+fn ensureChordTarget() ?Id {
+    if (chord_target) |t| return t;
+    const sup: objc.Class = @ptrCast(cls("NSObject"));
+    const c = objc.objc_allocateClassPair(sup, "KoruChordTick", 0) orelse return null;
+    _ = objc.class_addMethod(c, sel("chordTick:"), @ptrCast(&impChordTick), "v@:@");
+    objc.objc_registerClassPair(c);
+    const t = send(Id, send(Id, @as(Id, @ptrCast(c)), sel("alloc")), sel("init"));
+    chord_target = t;
+    return t;
+}
+
+// Watch a modifier chord — `! hotkey` fires with key 0 on press/release
+// edges while every mask bit is held. mask is NSEventModifierFlags bits
+// (see the section comment above).
+~pub tor mods.watch { bits: i64 }
+| chording *Chord<chording!>
+| err string
+
+~proc mods.watch|zig {
+    if (chord_timer == null) {
+        const t = ensureChordTarget() orelse return .{ .err = "host: chord target failed" };
+        const timer = send5(
+            Id, f64, Id, SEL, Id, bool,
+            cls("NSTimer"),
+            sel("timerWithTimeInterval:target:selector:userInfo:repeats:"),
+            0.008, t, sel("chordTick:"), @as(Id, null), true,
+        );
+        const rl = send(Id, cls("NSRunLoop"), sel("mainRunLoop"));
+        send2(void, Id, Id, rl, sel("addTimer:forMode:"), timer, NSDefaultRunLoopMode);
+        chord_timer = timer;
+    }
+    chord_mask = @bitCast(bits);
+    chord_active = false;
+    const c = std.heap.page_allocator.create(Chord) catch @panic("host: OOM");
+    c.* = .{ .mask = @bitCast(bits) };
+    return .{ .chording = c };
+}
+
+// Stop watching — clears the mask; the tick invalidates the timer itself.
+~pub tor mods.unwatch { chord: *Chord<!chording> }
+
+~proc mods.unwatch|zig {
+    chord_mask = 0;
+    std.heap.page_allocator.destroy(chord);
+}
+
+// ============================================================================
 // Mic capture — input-only AUHAL on the default input device. No output
 // element, no VoiceProcessingIO pair: the process never becomes a voice
 // session, so other audio is not ducked. AUHAL delivers the device's native
