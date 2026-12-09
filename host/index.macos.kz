@@ -1266,7 +1266,14 @@ fn impChordTick(_recv: Id, _s: SEL, timer: Id) callconv(.c) void {
     _ = _recv;
     _ = _s;
     const mods = send(u64, cls("NSEvent"), sel("modifierFlags"));
-    const active = chord_mask != 0 and (mods & chord_mask) == chord_mask;
+    // NSEvent's numericPad bit (0x200000) rides along with this keyboard's
+    // cursor keys, and the cursor path can also raise fn. Treat that bit as
+    // contamination only while the chord is inactive: Shift+Left must not
+    // start FN+Shift, but pressing a cursor key during an already-held real
+    // chord must not end dictation early either.
+    const chord_bits = chord_mask != 0 and (mods & chord_mask) == chord_mask;
+    const numeric_pad = (mods & 0x200000) != 0;
+    const active = if (chord_active) chord_bits else chord_bits and !numeric_pad;
     if (active != chord_active) {
         chord_active = active;
         pushHotkey(.{ .key = 0, .mods = @bitCast(mods), .down = if (active) 1 else 0 });
