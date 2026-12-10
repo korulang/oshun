@@ -1367,9 +1367,10 @@ extern fn AudioConverterDispose(conv: Id) i32;
 extern fn AudioConverterSetProperty(conv: Id, prop: u32, size: u32, data: ?*const anyopaque) i32;
 extern fn AudioConverterFillComplexBuffer(conv: Id, input_proc: ConverterInputProc, user: ?*anyopaque, out_packets: *u32, out_data: ?*AudioBufList, packet_desc: ?*anyopaque) i32;
 
-// Enough for 31s at 48kHz — the ring holds native-rate input, not the
-// resampled 16kHz output. At 44.1kHz that is a little over 31s.
-const MIC_RING_CAP: usize = 48000 * 31;
+// Enough for 95s at 48kHz — the ring holds native-rate input, not the
+// resampled 16kHz output. At 44.1kHz that is longer; high-rate devices get
+// less wall-clock coverage until capture moves to continuous 16kHz storage.
+const MIC_RING_CAP: usize = 48000 * 95;
 var mic_ring: [MIC_RING_CAP]f32 = undefined;
 var mic_head: usize = 0; // read pos
 var mic_tail: usize = 0; // write pos
