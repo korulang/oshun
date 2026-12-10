@@ -299,11 +299,14 @@ file-read(path: "/Users/larsde/src/omni/rough/schematic-01.svg") : svgtext
                                 | row _
                             |> std/store:insert(entries) { tx: "turnview", sub: "an agent turn — prompt, verdict, tool", tork: 9 }
                                 | row _
-                            |> std/store:insert(entries) { tx: "svg", sub: "schematic-01.svg — parsed, drawn native", tork: 19 }
+                            |> std/store:insert(entries) { tx: "svg", sub: "schematic-01.svg — parsed, drawn native", tork: 22 }
                                 | row lsvg0 |> std/store:stored { world.lsvg: lsvg0 }
                             |> std/store:insert(entries) { tx: "term", sub: "ghostty-vt — a live session in a card", tork: 10 }
                                                                 | row ts |> std/store:stored { world.termsel: ts }
                                     |> std/store:insert(entries) { tx: "aurora", sub: "ui moments — dark aurora composition", tork: 18 }
+                                    |> std/store:insert(entries) { tx: "rive-list2", sub: ".riv — component_list_2 Main", tork: 19 }
+                                    |> std/store:insert(entries) { tx: "rive-conv", sub: ".riv — data_converter_to_number main", tork: 20 }
+                                    |> std/store:insert(entries) { tx: "rive-joy", sub: ".riv — joystick keyframe, animates", tork: 21 }
                                         | row _ |> std/store:insert(asegs) { id: 0, x0: 690.0, y0: 324.0, mx: 410.0, my: 334.0, x1: 214.0, y1: 364.0 }
                                             | row _ |> std/store:insert(asegs) { id: 1, x0: 214.0, y0: 364.0, mx: 830.0, my: 362.0, x1: 748.0, y1: 266.0 }
                                                 | row _ |> std/store:insert(asegs) { id: 2, x0: 748.0, y0: 266.0, mx: 610.0, my: 112.0, x1: 404.0, y1: 58.0 }
@@ -435,6 +438,36 @@ file-read(path: "/Users/larsde/src/omni/rough/schematic-01.svg") : svgtext
                                 |> std/store:stored { world.sel: aid }
                     |> if (world.frame == 51 and world.live == 0)
                         | then |> libs/canvas:window.snap(path: "/tmp/gallery_pick_aurora.bmp")
+                    // the rive herd — select each new .riv entry by tork, snap
+                    |> if (world.frame == 54 and world.live == 0)
+                        | then |> std/store:query(entries)
+                            ! query { [row]r19, [id]r19id } when r19.tork == 19
+                                |> std/store:stored { world.sel: r19id }
+                    |> if (world.frame == 59 and world.live == 0)
+                        | then |> libs/canvas:window.snap(path: "/tmp/gallery_pick_rive_list2.bmp")
+                    |> if (world.frame == 60 and world.live == 0)
+                        | then |> std/store:query(entries)
+                            ! query { [row]r20, [id]r20id } when r20.tork == 20
+                                |> std/store:stored { world.sel: r20id }
+                    |> if (world.frame == 64 and world.live == 0)
+                        | then |> libs/canvas:window.snap(path: "/tmp/gallery_pick_rive_conv.bmp")
+                    |> if (world.frame == 65 and world.live == 0)
+                        | then |> std/store:query(entries)
+                            ! query { [row]r21, [id]r21id } when r21.tork == 21
+                                |> std/store:stored { world.sel: r21id }
+                    |> if (world.frame == 69 and world.live == 0)
+                        | then |> libs/canvas:window.snap(path: "/tmp/gallery_pick_rive_joy.bmp")
+                    // joystick animation pair — select at 85 with no
+                    // intervening picks; snaps at 90 and 97 isolate the
+                    // card's own motion from chrome churn
+                    |> if (world.frame == 85 and world.live == 0)
+                        | then |> std/store:query(entries)
+                            ! query { [row]r21b, [id]r21bid } when r21b.tork == 21
+                                |> std/store:stored { world.sel: r21bid }
+                    |> if (world.frame == 90 and world.live == 0)
+                        | then |> libs/canvas:window.snap(path: "/tmp/gallery_pick_rive_joy_b.bmp")
+                    |> if (world.frame == 97 and world.live == 0)
+                        | then |> libs/canvas:window.snap(path: "/tmp/gallery_pick_rive_joy_c.bmp")
                     // EMIT — blind over view. el.clip carries no eid, so
                     // clip cmds are discriminated by DFS emission order:
                     // clip 0 is the sidebar list, clip 1 the stage.
@@ -546,7 +579,7 @@ file-read(path: "/Users/larsde/src/omni/rough/schematic-01.svg") : svgtext
                                     // the sidebar. Containment, not z-order.
                                     |> libs/canvas:draw.clip.push(f, x: fworld.sx0 + 24.0, y: fworld.sy0 + 24.0, w: fworld.sx1 - fworld.sx0 - 48.0, h: fworld.sy1 - fworld.sy0 - 48.0)
                                     |> libs/components/glasscard:glasscard(win: w, f, tex: world.gtex, cx: (fworld.sx0 + fworld.sx1) / 2.0 - 115.0, cy: (fworld.sy0 + fworld.sy1) / 2.0, w: 210.0, h: 58.0, bx: fworld.sx0 + 24.0 - 110.0 + fworld.ddx, by: fworld.sy0 + 24.0 - 110.0 + fworld.ddy, bw: fworld.sx1 - fworld.sx0 - 48.0 + 220.0, bh: fworld.sy1 - fworld.sy0 - 48.0 + 220.0, rad: 29.0, label: "frost", world.face, a: 1.0, li: 1.0, lg: 1.0, lb: 1.0)
-                                    |> libs/components/lens:lens(win: w, f, tex: world.gtex, cx: (fworld.sx0 + fworld.sx1) / 2.0 + 115.0, cy: (fworld.sy0 + fworld.sy1) / 2.0, w: 210.0, h: 58.0, bx: fworld.sx0 + 24.0 - 110.0 + fworld.ddx, by: fworld.sy0 + 24.0 - 110.0 + fworld.ddy, bw: fworld.sx1 - fworld.sx0 - 48.0 + 220.0, bh: fworld.sy1 - fworld.sy0 - 48.0 + 220.0, rad: 29.0, label: "lens", world.face, a: 1.0, tr: 0.10, tg: 0.12, tb: 0.17, ta: 0.55, li: 1.0, lg: 1.0, lb: 1.0)
+                                    |> libs/components/lens:lens(win: w, f, cx: (fworld.sx0 + fworld.sx1) / 2.0 + 115.0, cy: (fworld.sy0 + fworld.sy1) / 2.0, w: 210.0, h: 58.0, rad: 29.0, label: "lens", world.face, a: 1.0, tr: 0.10, tg: 0.12, tb: 0.17, ta: 0.55, li: 1.0, lg: 1.0, lb: 1.0)
                                     |> libs/canvas:draw.clip.pop(f)
                             // AVATAR — the medallion swaps faces on world.mood;
                             // four pills below are the mood buttons (hit-tested
@@ -588,6 +621,12 @@ file-read(path: "/Users/larsde/src/omni/rough/schematic-01.svg") : svgtext
                             |> if (se.tork == 17)
                                 | then |> libs/components/rive_card:rive-card(f, path: "/Users/larsde/src/oshun/canvas/tests/assets/component_list_follow_path.riv", ab: 18, fr: world.frame, x: (fworld.sx0 + fworld.sx1) / 2.0 - 160.0, y: fworld.sy0 + 60.0, w: 320.0, h: 320.0)
                             |> if (se.tork == 19)
+                                | then |> libs/components/rive_card:rive-card(f, path: "canvas/tests/assets/rive/component_list_2.riv", ab: 15, fr: world.frame, x: (fworld.sx0 + fworld.sx1) / 2.0 - 160.0, y: fworld.sy0 + 60.0, w: 320.0, h: 320.0)
+                            |> if (se.tork == 20)
+                                | then |> libs/components/rive_card:rive-card(f, path: "canvas/tests/assets/rive/data_converter_to_number.riv", ab: 29, fr: world.frame, x: (fworld.sx0 + fworld.sx1) / 2.0 - 160.0, y: fworld.sy0 + 60.0, w: 320.0, h: 320.0)
+                            |> if (se.tork == 21)
+                                | then |> libs/components/rive_card:rive-card(f, path: "canvas/tests/assets/rive/joystick_databound_keyframe_test.riv", ab: 11, fr: world.frame, x: (fworld.sx0 + fworld.sx1) / 2.0 - 160.0, y: fworld.sy0 + 60.0, w: 320.0, h: 320.0)
+                            |> if (se.tork == 22)
                                 | then |> koru/svg:warm(f)
                                     |> koru/svg:render(doc: world.svgdoc, f, scale: 0.30, ox: (fworld.sx0 + fworld.sx1) / 2.0 - 162.0, oy: fworld.sy0 + 96.0) : _
                     // THE FLIGHT — the clicked row's pill travels to the
