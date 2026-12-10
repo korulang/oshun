@@ -586,6 +586,60 @@ const msl_src: [:0]const u8 =
     \\        float3 bc = max(acc - float3(clamp(i.silk.x, 0.0, 1.0)), float3(0.0));
     \\        return float4(bc * i.color.a, 0.0) * clip_cover;
     \\    }
+    \\    if (i.kind == 12.0) {
+    \\        // Dome — a hemisphere of glass over the captured scene.
+    \\        // Disc pixels read as points on a sphere cap: border_width is
+    \\        // bulge 0..1, inflating a flat window into a hemisphere. The
+    \\        // surface normal bends the look-through along the slope
+    \\        // (silk.x, points), magnifies the center, splits the channels
+    \\        // (silk.w), frosts through the mip chain (silk.y, points),
+    \\        // and carries diffuse/specular/fresnel limb light (silk.z is
+    \\        // specular gain, border_color.x the rim). At bulge=0 the pane
+    \\        // is a perfect window — emergence starts from nothing.
+    \\        float B = clamp(i.border_width, 0.0, 1.0);
+    \\        float shape = smoothstep(0.0, 0.12, B);
+    \\        float hr = min(half_size.x, half_size.y);
+    \\        float2 u = p / max(hr, 0.001);
+    \\        float r2 = dot(u, u);
+    \\        float nz = sqrt(max(0.0, 1.0 - min(r2, 1.0)));
+    \\        float3 Ns = float3(u.x, u.y, nz);
+    \\        float3 N = normalize(mix(float3(0.0, 0.0, 1.0), Ns, B));
+    \\        float3 L = normalize(float3(-0.45, -0.65, 0.75));
+    \\        float3 H = normalize(L + float3(0.0, 0.0, 1.0));
+    \\        float dif = 0.70 + 0.30 * dot(N, L);
+    \\        float spec = pow(max(dot(N, H), 0.0), 56.0) * i.silk.z * shape;
+    \\        float fres = pow(1.0 - max(N.z, 0.0), 3.0) * shape;
+    \\        float limb = mix(1.0, 0.55 + 0.45 * nz, shape);
+    \\        float px_per_pt = float(scene.get_width()) / max(fvp.x, 1.0);
+    \\        float2 wc = i.rect.xy + half_size;
+    \\        float2 rel = in.world - wc;
+    \\        float mag = 1.0 + 0.30 * B * nz;
+    \\        float2 samp = wc + rel / mag + N.xy * (i.silk.x * B);
+    \\        float2 suv = samp / fvp;
+    \\        float spread = i.silk.w * B * 4.0 / float(scene.get_width());
+    \\        float soft = log2(max(1.0, 2.5 * i.silk.y * px_per_pt));
+    \\        float finest = log2(max(px_per_pt, 1e-3));
+    \\        float mip = max(0.0, finest + soft);
+    \\        constexpr sampler ds(filter::linear, mip_filter::linear, address::clamp_to_edge);
+    \\        float3 col;
+    \\        if (i.silk.w * B < 0.01) {
+    \\            col = scene.sample(ds, suv, level(mip)).rgb;
+    \\        } else {
+    \\            col = float3(
+    \\                scene.sample(ds, suv + N.xy * spread, level(mip)).r,
+    \\                scene.sample(ds, suv, level(mip)).g,
+    \\                scene.sample(ds, suv - N.xy * spread, level(mip)).b);
+    \\        }
+    \\        float3 shown = col * dif * limb;
+    \\        shown += spec * float3(1.0, 0.97, 0.90);
+    \\        shown += fres * i.border_color.x * float3(1.0, 0.95, 0.85) * 0.6;
+    \\        float grey = dot(shown, float3(0.2126, 0.7152, 0.0722));
+    \\        shown = clamp(mix(float3(grey), shown, i.border_color.y), 0.0, 1.0);
+    \\        shown = shown * (1.0 - i.color.a) + i.color.rgb * i.color.a;
+    \\        float gaa = max(fwidth(d), 0.0001) * 0.5;
+    \\        float gcov = 1.0 - smoothstep(-gaa, gaa, d);
+    \\        return float4(shown, gcov) * clip_cover;
+    \\    }
     \\    if (i.kind == 7.0) {
     \\        // Stroked quadratic Bézier — i.uv is P0.xy,P1.xy, i.silk.xy
     \\        // is P2.xy, border_width the full stroke width in points.
@@ -729,6 +783,7 @@ const inst_gradient: f32 = 8;
 const inst_gradient_radial: f32 = 9;
 const inst_pathtex: f32 = 10;
 const inst_bloom: f32 = 11;
+const inst_dome: f32 = 12;
 // NOTE: the native arm (index.koru-native.kz) does not implement kinds 8/9 yet.
 // A native consumer calling draw.gradient refuses at compile, not silently.
 
@@ -1542,6 +1597,138 @@ fn writeBmp(path: []const u8, px: []const u8, w: u32, h: u32) void {
 // Private-storage textures forbid CPU getBytes — readback is a blit copy
 // into a shared-mode MTLBuffer, synced. Shared by the drawable snapshot
 // and the offscreen surface's snap.
+// Braille cellification — GPU readback -> terminal cells in-process. Each
+// cell is 2x4 subpixels; ink mask -> braille glyph, ink color -> truecolor fg,
+// paper color -> bg. The console renderer's present path.
+const braille_bits = [4][2]u8{ .{ 0x01, 0x08 }, .{ 0x02, 0x10 }, .{ 0x04, 0x20 }, .{ 0x40, 0x80 } };
+
+fn cellifyAnsi(px: []const u8, tw: usize, th: usize, cols: u32, rows_: u32) void {
+    const sx = @as(f64, @floatFromInt(tw)) / (@as(f64, @floatFromInt(cols)) * 2.0);
+    const sy = @as(f64, @floatFromInt(th)) / (@as(f64, @floatFromInt(rows_)) * 4.0);
+    // bg reference = top-left texel (BGRA -> rgb)
+    const br: f64 = @floatFromInt(px[2]);
+    const bg: f64 = @floatFromInt(px[1]);
+    const bb: f64 = @floatFromInt(px[0]);
+
+    var out = std.array_list.Managed(u8).init(std.heap.page_allocator);
+    defer out.deinit();
+    out.appendSlice("\x1b[H") catch return;
+
+    var cy: u32 = 0;
+    while (cy < rows_) : (cy += 1) {
+        var cx: u32 = 0;
+        while (cx < cols) : (cx += 1) {
+            var mask: u21 = 0;
+            var ir: f64 = 0;
+            var ig: f64 = 0;
+            var ib: f64 = 0;
+            var in: usize = 0;
+            var pr: f64 = 0;
+            var pg: f64 = 0;
+            var pb: f64 = 0;
+            var pn: usize = 0;
+            var dy: usize = 0;
+            while (dy < 4) : (dy += 1) {
+                var dx: usize = 0;
+                while (dx < 2) : (dx += 1) {
+                    const fx = (@as(f64, @floatFromInt(cx * 2 + dx)) + 0.5) * sx;
+                    const fy = (@as(f64, @floatFromInt(cy * 4 + dy)) + 0.5) * sy;
+                    const x0 = @min(tw -| 1, @as(usize, @intFromFloat(fx)));
+                    const y0 = @min(th -| 1, @as(usize, @intFromFloat(fy)));
+                    const x1 = @min(tw, @max(x0 + 1, @as(usize, @intFromFloat(fx + sx))));
+                    const y1 = @min(th, @max(y0 + 1, @as(usize, @intFromFloat(fy + sy))));
+                    var r: f64 = 0;
+                    var g: f64 = 0;
+                    var b: f64 = 0;
+                    var n: usize = 0;
+                    var yy = y0;
+                    while (yy < y1) : (yy += 1) {
+                        var xx = x0;
+                        while (xx < x1) : (xx += 1) {
+                            const i = (yy * tw + xx) * 4;
+                            r += @as(f64, @floatFromInt(px[i + 2]));
+                            g += @as(f64, @floatFromInt(px[i + 1]));
+                            b += @as(f64, @floatFromInt(px[i]));
+                            n += 1;
+                        }
+                    }
+                    if (n == 0) continue;
+                    const nf = @as(f64, @floatFromInt(n));
+                    const cr = r / nf;
+                    const cg = g / nf;
+                    const cb = b / nf;
+                    const dr = cr - br;
+                    const dg = cg - bg;
+                    const db = cb - bb;
+                    if (@sqrt(dr * dr + dg * dg + db * db) > 42.0) {
+                        mask |= braille_bits[dy][dx];
+                        ir += cr;
+                        ig += cg;
+                        ib += cb;
+                        in += 1;
+                    } else {
+                        pr += cr;
+                        pg += cg;
+                        pb += cb;
+                        pn += 1;
+                    }
+                }
+            }
+            const inf = @as(f64, @floatFromInt(@max(in, 1)));
+            const pnf = @as(f64, @floatFromInt(@max(pn, 1)));
+            const fr = if (in > 0) @as(u8, @intFromFloat(@round(ir / inf))) else 0;
+            const fg = if (in > 0) @as(u8, @intFromFloat(@round(ig / inf))) else 0;
+            const fb = if (in > 0) @as(u8, @intFromFloat(@round(ib / inf))) else 0;
+            const pfr = if (pn > 0) @as(u8, @intFromFloat(@round(pr / pnf))) else @as(u8, @intFromFloat(br));
+            const pfg = if (pn > 0) @as(u8, @intFromFloat(@round(pg / pnf))) else @as(u8, @intFromFloat(bg));
+            const pfb = if (pn > 0) @as(u8, @intFromFloat(@round(pb / pnf))) else @as(u8, @intFromFloat(bb));
+            var buf: [64]u8 = undefined;
+            var fbs = std.io.fixedBufferStream(&buf);
+            const w = fbs.writer();
+            w.print("\x1b[38;2;{d};{d};{d}m\x1b[48;2;{d};{d};{d}m", .{ fr, fg, fb, pfr, pfg, pfb }) catch continue;
+            if (mask == 0) {
+                w.writeByte(' ') catch continue;
+            } else {
+                const cp: u21 = 0x2800 + mask;
+                var u8buf: [4]u8 = undefined;
+                const blen: usize = @intCast(std.unicode.utf8Encode(cp, &u8buf) catch 0);
+                w.writeAll(u8buf[0..blen]) catch continue;
+            }
+            out.appendSlice(fbs.getWritten()) catch return;
+        }
+        out.append('\n') catch return;
+    }
+    out.appendSlice("\x1b[J\x1b[?25l") catch return;
+    std.fs.File.stdout().writeAll(out.items) catch {};
+}
+
+fn presentAnsi(device: Id, queue: Id, tex: Id, cols: u32, rows_: u32) void {
+    const tw: u64 = send(u64, tex, sel("width"));
+    const th: u64 = send(u64, tex, sel("height"));
+    const len: usize = @intCast(tw * th * 4);
+
+    const mtlbuf = send2(Id, usize, u64, device, sel("newBufferWithLength:options:"), len, 0);
+    const cmd = send(Id, queue, sel("commandBuffer"));
+    const blit = send(Id, cmd, sel("blitCommandEncoder"));
+    const Blit = *const fn (Id, SEL, Id, u64, u64, MTLOrigin, MTLSize, Id, u64, u64, u64) callconv(.c) void;
+    const copy: Blit = @ptrCast(&objc.objc_msgSend);
+    copy(
+        blit,
+        sel("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:"),
+        tex, 0, 0,
+        .{ .x = 0, .y = 0, .z = 0 },
+        .{ .width = tw, .height = th, .depth = 1 },
+        mtlbuf, 0, tw * 4, len,
+    );
+    send(void, blit, sel("endEncoding"));
+    send(void, cmd, sel("commit"));
+    send(void, cmd, sel("waitUntilCompleted"));
+
+    const contents: [*]u8 = @ptrCast(send(?*anyopaque, mtlbuf, sel("contents")));
+    cellifyAnsi(contents[0..len], @intCast(tw), @intCast(th), cols, rows_);
+    send(void, mtlbuf, sel("release"));
+}
+
 fn readbackToBmp(device: Id, queue: Id, tex: Id, path: []const u8) void {
     const tw: u64 = send(u64, tex, sel("width"));
     const th: u64 = send(u64, tex, sel("height"));
@@ -2796,6 +2983,55 @@ pub const Surface = struct {
     readbackToBmp(s.device, s.queue, s.tex, path);
 }
 
+// Console present: GPU readback cellified to braille+truecolor ANSI on
+// stdout, in-process — no BMP, no file, no pipe. The terminal is the display.
+~pub tor offscreen.present.ansi { s: *Surface<ready>, cols: i64, rows: i64 }
+
+~proc offscreen.present.ansi|zig {
+    if (s.last == null) return;
+    send(void, s.last, sel("waitUntilCompleted"));
+    presentAnsi(s.device, s.queue, s.tex, @intCast(@max(cols, 0)), @intCast(@max(rows, 0)));
+}
+
+// Pixel readback as data: the frame's BGRA bytes handed to the consumer as a
+// borrowed string — same blit readback as snap, into one persistent shared
+// buffer reused across frames (no per-frame alloc/copy; contents are
+// overwritten by the next call, so the borrow is frame-scoped like imgblob).
+var pxbuf: Id = undefined;
+var pxbuf_len: usize = 0;
+
+~pub tor offscreen.pixels { s: *Surface<ready> } -> string
+
+~proc offscreen.pixels|zig {
+    if (s.last == null) @panic("metal: offscreen.pixels: no frame committed");
+    send(void, s.last, sel("waitUntilCompleted"));
+    const tw: u64 = send(u64, s.tex, sel("width"));
+    const th: u64 = send(u64, s.tex, sel("height"));
+    const len: usize = @intCast(tw * th * 4);
+    if (pxbuf_len < len) {
+        if (pxbuf_len > 0) send(void, pxbuf, sel("release"));
+        pxbuf = send2(Id, usize, u64, s.device, sel("newBufferWithLength:options:"), len, 0);
+        pxbuf_len = len;
+    }
+    const cmd = send(Id, s.queue, sel("commandBuffer"));
+    const blitenc = send(Id, cmd, sel("blitCommandEncoder"));
+    const Blit = *const fn (Id, SEL, Id, u64, u64, MTLOrigin, MTLSize, Id, u64, u64, u64) callconv(.c) void;
+    const copy: Blit = @ptrCast(&objc.objc_msgSend);
+    copy(
+        blitenc,
+        sel("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:"),
+        s.tex, 0, 0,
+        .{ .x = 0, .y = 0, .z = 0 },
+        .{ .width = tw, .height = th, .depth = 1 },
+        pxbuf, 0, tw * 4, len,
+    );
+    send(void, blitenc, sel("endEncoding"));
+    send(void, cmd, sel("commit"));
+    send(void, cmd, sel("waitUntilCompleted"));
+    const contents: [*]u8 = @ptrCast(send(?*anyopaque, pxbuf, sel("contents")));
+    return contents[0..len];
+}
+
 ~pub tor offscreen.close { s: *Surface<!ready> }
 
 ~proc offscreen.close|zig {
@@ -3021,6 +3257,32 @@ pub const Surface = struct {
         .kind = inst_glass,
         .clip_round = clipRound(f),
         .silk = .{ @floatCast(bezel), @floatCast(refract), @floatCast(frost), @floatCast(aberr) },
+    });
+}
+
+// Dome — a hemisphere of glass over the captured scene (inst kind 12).
+// bulge inflates the pane from a flat window (0, invisible) to a full
+// hemisphere (1); refract bends the look-through along the surface slope
+// in points, frost blurs through the mip chain (deviation in points,
+// 0 = clear), spec is the highlight gain, chroma the RGB split fraction.
+// rim is the limb-light intensity (0..1), sat the saturation; r,g,b,a is
+// the dome's tint (a = tint strength, not opacity). Requires draw.capture
+// earlier in the frame — the dome reads texture(2), not an atlas stand-in.
+~pub tor draw.dome { f: *Frame<frame>, x: f64, y: f64, w: f64, h: f64, radius: f64, bulge: f64, refract: f64, rim: f64, frost: f64, spec: f64, chroma: f64, sat: f64, r: f64, g: f64, b: f64, a: f64 }
+
+~proc draw.dome|zig {
+    if (!f.captured) @panic("metal: draw.dome needs draw.capture earlier in the frame — the dome reads the captured scene");
+    instPush(f, .{
+        .rect = .{ @floatCast(x), @floatCast(y), @floatCast(w), @floatCast(h) },
+        .color = .{ @floatCast(r), @floatCast(g), @floatCast(b), @floatCast(a) },
+        .border_color = .{ @floatCast(rim), @floatCast(sat), 0, 0 },
+        .uv = .{ 0, 0, 0, 0 },
+        .clip = curClip(f),
+        .radius = @floatCast(radius),
+        .border_width = @floatCast(bulge),
+        .kind = inst_dome,
+        .clip_round = clipRound(f),
+        .silk = .{ @floatCast(refract), @floatCast(frost), @floatCast(spec), @floatCast(chroma) },
     });
 }
 
@@ -4163,11 +4425,17 @@ fn traceClipMac(w: usize, h: usize, acc: []const u8) void {
         y0 = @max(y0, 0.0);
         x1 = @min(x1, @as(f64, f.vp_w));
         y1 = @min(y1, @as(f64, f.vp_h));
+        if (x1 - x0 <= 0 or y1 - y0 <= 0 or !(x1 - x0 < 1e9)) {
+            std.debug.print("CLIPDBG inverted/degenerate box x0={d} y0={d} x1={d} y1={d} minx={d} maxx={d} miny={d} maxy={d} vp={d}x{d}\n", .{ x0, y0, x1, y1, minx, maxx, miny, maxy, f.vp_w, f.vp_h });
+            return;
+        }
         w = @intFromFloat(x1 - x0);
         h = @intFromFloat(y1 - y0);
         empty_mask = false;
-        if (w > path_atlas_max or h > path_atlas_max)
+        if (w > path_atlas_max or h > path_atlas_max) {
+            std.debug.print("CLIPDBG oversize w={d} h={d} x0={d} y0={d} x1={d} y1={d} vp={d}x{d}\n", .{ w, h, x0, y0, x1, y1, f.vp_w, f.vp_h });
             @panic("metal: draw.clip.push.path mask doesn't fit the path atlas");
+        }
     }
 
     // AND coverage: alpha product across every active path clip + new.
@@ -4213,8 +4481,15 @@ fn traceClipMac(w: usize, h: usize, acc: []const u8) void {
         px[j * 4 + 2] = a;
         px[j * 4 + 3] = a;
     }
-    const uv = f.paths_img.slot(px, @intCast(w), @intCast(h)) orelse
-        @panic("metal: draw.clip.push.path mask doesn't fit the path atlas");
+    // Atlas exhausted this frame: skip the clip mask rather than abort the
+    // frame. The draw still happens, unclipped by this push.
+    const uv = f.paths_img.slot(px, @intCast(w), @intCast(h)) orelse {
+        // Path atlas exhausted for this frame (one viewport-scale mask per
+        // clip push; a scene with hundreds of drawables outgrows 8192²).
+        // Skipping this clip keeps the frame instead of aborting it.
+        std.heap.page_allocator.free(px);
+        return;
+    };
     std.heap.page_allocator.free(px);
 
     // Rect part of the clip is unchanged — inherit the parent's entry

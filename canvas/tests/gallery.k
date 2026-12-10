@@ -52,6 +52,8 @@ import aurora/frame
 import aurora/prompt_box
 import aurora/card
 import libs/vt
+import koru/xml
+import koru/svg
 import app/omni_img
 import oshun
 import std/args
@@ -70,8 +72,8 @@ std/store:new(world) {
     codeslot: -1[i64], diffslot: -1[i64], termh: -1[i64], seltork: -1[i64], termsel: -1[i64],
     tex: -1[i64], gtex: -1[i64], face: 0[i64], cface: -1[i64], dface: -1[i64], tface: -1[i64],
     fu: -1[i64], psel: -1[i64], dive: 0[i64], coghot: 0[i64],
-    mood: 0[i64], atork: -1[i64], rivesel: -1[i64],
-    l0: -1[i64], l1: -1[i64],
+    mood: 0[i64], atork: -1[i64], rivesel: -1[i64], svgdoc: 0[i64],
+    l0: -1[i64], l1: -1[i64], lsvg: -1[i64],
     v0: -1[i64], v1: -1[i64], v2: -1[i64], v3: -1[i64],
     aseg: 0[i64], anav: 0[i64],
 }
@@ -105,6 +107,17 @@ std/store:new(aclock) {
 }
 std/store:new(asegs, capacity: 8) { id: i64, x0: f64, y0: f64, mx: f64, my: f64, x1: f64, y1: f64 }
 std/store:new(acards, capacity: 4) { id: i64, x: f64, lx0: f64, ly0: f64, r0: f64, g0: f64, b0: f64, lx1: f64, ly1: f64, r1: f64, g1: f64, b1: f64 }
+
+// Whole-file read for the SVG scene (std/fs has read-lines only).
+pub tor file-read { path: string } -> string<std/io:allocated!>
+
+proc file-read|zig {
+    const std = @import("std");
+    const alloc = koru_allocator();
+    const data = std.fs.cwd().readFileAlloc(alloc, path, 8 * 1024 * 1024) catch return "";
+    return data;
+}
+
 
 // Entry-handle set — refilled each frame from the entries query; a click
 // on a sidebar row resolves sel by membership here.
@@ -157,6 +170,10 @@ oshun:component(seed, spec) {
     </panel>
 }
 
+file-read(path: "/Users/larsde/src/omni/rough/schematic-01.svg") : svgtext
+|> koru/xml:parse(text: svgtext) : svgdoc0
+|> std/io:free(content: svgtext)
+|> std/store:stored { world.svgdoc: svgdoc0 }
 [with]std/bridge:create(id: "omni", scope: "image", world: "/tmp/omni_gallery_world"): br
 |> libs/clay:init(width: 1000, height: 620)
 | cl h |> libs/canvas:window.open(width: 1000, height: 620, title: "omni gallery — catalog")
@@ -282,6 +299,8 @@ oshun:component(seed, spec) {
                                 | row _
                             |> std/store:insert(entries) { tx: "turnview", sub: "an agent turn — prompt, verdict, tool", tork: 9 }
                                 | row _
+                            |> std/store:insert(entries) { tx: "svg", sub: "schematic-01.svg — parsed, drawn native", tork: 19 }
+                                | row lsvg0 |> std/store:stored { world.lsvg: lsvg0 }
                             |> std/store:insert(entries) { tx: "term", sub: "ghostty-vt — a live session in a card", tork: 10 }
                                                                 | row ts |> std/store:stored { world.termsel: ts }
                                     |> std/store:insert(entries) { tx: "aurora", sub: "ui moments — dark aurora composition", tork: 18 }
@@ -568,6 +587,9 @@ oshun:component(seed, spec) {
                                 | then |> libs/components/reference_widgets:reference-flight(win: w, f, world.face, x: (fworld.sx0 + fworld.sx1) / 2.0 - 300.0, y: fworld.sy0 + 140.0, s: 1.5)
                             |> if (se.tork == 17)
                                 | then |> libs/components/rive_card:rive-card(f, path: "/Users/larsde/src/oshun/canvas/tests/assets/component_list_follow_path.riv", ab: 18, fr: world.frame, x: (fworld.sx0 + fworld.sx1) / 2.0 - 160.0, y: fworld.sy0 + 60.0, w: 320.0, h: 320.0)
+                            |> if (se.tork == 19)
+                                | then |> koru/svg:warm(f)
+                                    |> koru/svg:render(doc: world.svgdoc, f, scale: 0.30, ox: (fworld.sx0 + fworld.sx1) / 2.0 - 162.0, oy: fworld.sy0 + 96.0) : _
                     // THE FLIGHT — the clicked row's pill travels to the
                     // header slot; its fill dissolves into bare text.
                     |> if (world.fu >= 0 and fworld.ft < 1.0)
@@ -631,7 +653,11 @@ oshun:component(seed, spec) {
                         | then |> std/store:stored { world.sel: world.l1 }
                     |> if (world.frame == 126 and world.live == 0)
                         | then |> libs/canvas:window.snap(path: "/tmp/gallery_widget_flight.bmp")
-                    |> if (world.frame == 130 and world.live == 0)
+                    |> if (world.frame == 140 and world.live == 0)
+                        | then |> std/store:stored { world.sel: world.lsvg }
+                    |> if (world.frame == 148 and world.live == 0)
+                        | then |> libs/canvas:window.snap(path: "/tmp/gallery_svg.bmp")
+                    |> if (world.frame == 158 and world.live == 0)
                         | then |> libs/host:quit()
                 ! key-down k when k.code == 53 and world.dive == 0 |> libs/host:quit()
                 ! key-down k when k.code == 53 and world.dive == 1
