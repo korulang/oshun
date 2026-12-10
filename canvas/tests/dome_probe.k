@@ -40,7 +40,7 @@ libs/canvas:window.open(width: 800, height: 560, title: "dome probe")
         |> std/store:stored { sd.ddx: d1 * 60.0 + d2 * 15.0, sd.ddy: d3 * 45.0 + d4 * 12.0 }
         |> std/ctx(theme)
         |> libs/components/glasscard:glasscard(win: w, f, st.tex, cx: 285.0, cy: 280.0, w: 210.0, h: 58.0, bx: 80.0 + sd.ddx, by: 170.0 + sd.ddy, bw: 640.0, bh: 220.0, rad: 29.0, label: "frost", st.face, a: 1.0, li: 1.0, lg: 1.0, lb: 1.0)
-        |> libs/components/lens:lens(win: w, f, st.tex, cx: 515.0, cy: 280.0, w: 210.0, h: 58.0, bx: 80.0 + sd.ddx, by: 170.0 + sd.ddy, bw: 640.0, bh: 220.0, rad: 29.0, label: "lens", st.face, a: 1.0, tr: 0.10, tg: 0.12, tb: 0.17, ta: 0.55, li: 1.0, lg: 1.0, lb: 1.0)
+        |> libs/components/lens:lens(win: w, f, cx: 515.0, cy: 280.0, w: 210.0, h: 58.0, rad: 29.0, label: "lens", st.face, a: 1.0, tr: 0.10, tg: 0.12, tb: 0.17, ta: 0.55, li: 1.0, lg: 1.0, lb: 1.0)
         |> if (st.frame == 20)
             | then |> libs/canvas:window.snap(path: "/tmp/dome_probe_a.bmp")
         |> if (st.frame == 80)
