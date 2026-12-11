@@ -1821,7 +1821,7 @@ var remote_faucet_pos: u64 = 0;
         var last_size = f.getEndPos() catch 0;
         var quiet: u64 = 0;
         var waited: u64 = 0;
-        while (quiet < 500 and waited < 5000) {
+        while (quiet < 150 and waited < 1200) {
             std.Thread.sleep(50 * std.time.ns_per_ms);
             waited += 50;
             const now_size = f.getEndPos() catch last_size;
