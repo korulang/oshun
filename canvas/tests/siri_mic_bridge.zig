@@ -18,6 +18,8 @@ const Pending = struct {
     len: usize,
 };
 
+var pcm_sink: ?std.fs.File = null;
+
 var line_buf: [8192]u8 = undefined;
 var hex_raw: [4096]u8 = undefined;
 var pending: Pending = undefined;
@@ -47,6 +49,7 @@ fn processAtt(dec: ?*anyopaque, att: []const u8, att_handle: u16, out: anytype, 
     if (n <= 0) return;
     stats.frames += 1;
     stats.last_seq = seq;
+    if (stats.frames % 20 == 1) std.debug.print("bridge: frame {d} seq {d}\n", .{ stats.frames, seq });
     // session boundary: the remote restarts seq at 0 on every mic-button press
     if (wav_file != null and session_frames > 0 and last_seq_in_session != null and seq < last_seq_in_session.?) {
         openSessionWav() catch {};
@@ -54,8 +57,9 @@ fn processAtt(dec: ?*anyopaque, att: []const u8, att_handle: u16, out: anytype, 
     last_seq_in_session = seq;
     session_frames += 1;
     const bytes = std.mem.sliceAsBytes(pcm_buf[0..@intCast(n)]);
-    out.writeAll(bytes) catch {};
-    out.flush() catch {};
+    out.writeAll(bytes) catch |e| std.debug.print("WRITE ERR: {s}\n", .{@errorName(e)});
+    out.flush() catch |e| std.debug.print("FLUSH ERR: {s}\n", .{@errorName(e)});
+    if (pcm_sink) |sf| sf.writeAll(bytes) catch |e| std.debug.print("SINK ERR: {s}\n", .{@errorName(e)});
     if (wav_file) |f| {
         f.seekFromEnd(0) catch {};
         f.writeAll(bytes) catch {};
@@ -158,11 +162,14 @@ pub fn main() !void {
     var att_handle: u16 = 0x0035;
     var wav_path: ?[]const u8 = null;
     var follow_path: []const u8 = "";
+    var pcm_out_path: []const u8 = "";
     while (args.next()) |a| {
         if (std.mem.eql(u8, a, "--wav")) {
             wav_path = args.next();
         } else if (std.mem.eql(u8, a, "--follow")) {
             follow_path = args.next() orelse "";
+        } else if (std.mem.eql(u8, a, "--out")) {
+            pcm_out_path = args.next() orelse "";
         } else {
             att_handle = try std.fmt.parseInt(u16, a, 0);
         }
@@ -217,6 +224,19 @@ pub fn main() !void {
         input_file = ff;
     }
 
+    // PCM sink: --out writes directly with positioned appends under our own
+    // control — shell `>>` redirection is a lie for zig's stdout writer,
+    // which issues positioned writes from offset zero and silently overwrites
+    // the file head instead of appending (measured 2026-12-11).
+    var pcm_file: ?std.fs.File = null;
+    if (pcm_out_path.len > 0) {
+        const pf = std.fs.cwd().createFile(pcm_out_path, .{ .truncate = false }) catch null;
+        if (pf) |f| {
+            f.seekFromEnd(0) catch {};
+            pcm_file = f;
+            pcm_sink = f;
+        }
+    }
     var out_buf: [8192]u8 = undefined;
     var out_w = std.fs.File.stdout().writer(&out_buf);
     const out = &out_w.interface;
