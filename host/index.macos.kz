@@ -1976,7 +1976,7 @@ fn pasteTextProc(text: []const u8) ?[]const u8 {
 // One synthesized key tap (down+up) into the HID stream — the same AX
 // grant gate as paste, because CGEventPost is the mechanism. keycode is
 // the macOS virtual keycode (Return = 36); caller picks meaning.
-~pub tor key.tap { keycode: i64 }
+~pub tor key.tap { keycode: i64, mods: ?i64 }
 | ok
 | err string
 
@@ -1992,6 +1992,11 @@ fn pasteTextProc(text: []const u8) ?[]const u8 {
     const kd = CGEventCreateKeyboardEvent(null, kc, true);
     const ku = CGEventCreateKeyboardEvent(null, kc, false);
     if (kd == null or ku == null) return .{ .err = "host: CGEventCreateKeyboardEvent returned null" };
+    if (@as(?i64, mods)) |m| {
+        const fl: u64 = @intCast(m);
+        CGEventSetFlags(kd, fl);
+        CGEventSetFlags(ku, fl);
+    }
     CGEventPost(0, kd); // kCGHIDEventTap
     CGEventPost(0, ku);
     cf.CFRelease(kd);
