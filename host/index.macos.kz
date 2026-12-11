@@ -1559,7 +1559,36 @@ fn micDrainResampled(max: i64, err_out: *i32) ?[]u8 {
 // 7=hardware-format get, 8=StreamFormat set, 9=StreamFormat get,
 // 10=SetInputCallback, 11=Initialize, 12=Start; -1 no component,
 // -2 format mismatch, -3 no default input device.
-~pub tor mic.start {}
+// Enumerate input-capable audio devices and return the first whose name
+// CONTAINS `name` — substring so "Siri Remote" matches "Siri Remote Mic"
+// and "AKG" matches the full product string. 0 means no match; callers
+// treat that as a loud error, never a silent fallthrough to default.
+fn findInputDeviceByName(name: []const u8) u32 {
+    const pool = objc_autoreleasePoolPush();
+    defer objc_autoreleasePoolPop(pool);
+    var addr = AudioObjectPropertyAddress{ .selector = 0x64657623, .scope = 0x676C6F62, .element = 0 }; // 'dev#'
+    var size: u32 = 0;
+    if (AudioObjectGetPropertyData(1, &addr, 0, null, &size, null) != 0) return 0;
+    if (size == 0) return 0;
+    const count = size / 4;
+    const devs = std.heap.page_allocator.alloc(u32, count) catch return 0;
+    defer std.heap.page_allocator.free(devs);
+    if (AudioObjectGetPropertyData(1, &addr, 0, null, &size, devs.ptr) != 0) return 0;
+    for (devs) |d| {
+        var cfname: Id = null;
+        var nsize: u32 = 8;
+        var naddr = AudioObjectPropertyAddress{ .selector = 0x6C6E616D, .scope = 0x676C6F62, .element = 0 }; // 'lnam'
+        if (AudioObjectGetPropertyData(d, &naddr, 0, null, &nsize, @ptrCast(&cfname)) != 0) continue;
+        if (cfname == null) continue;
+        var buf: [256]u8 = undefined;
+        if (!CFStringGetCString(cfname, &buf, buf.len, cf.kCFStringEncodingUTF8)) continue;
+        const got = std.mem.sliceTo(&buf, 0);
+        if (std.mem.indexOf(u8, got, name) != null) return d;
+    }
+    return 0;
+}
+
+~pub tor mic.start { device_name: ?string }
 | live *Mic<live!>
 | err i32
 
@@ -1585,13 +1614,34 @@ fn micDrainResampled(max: i64, err_out: *i32) ?[]u8 {
     if (st != 0) return .{ .err = st * 100 + 4 };
 
     var device: u32 = 0;
-    var device_size: u32 = 4;
-    const dev_addr = AudioObjectPropertyAddress{ .selector = 0x64496E20, .scope = 0x676C6F62, .element = 0 }; // 'dIn '/'glob'
-    st = AudioObjectGetPropertyData(1, &dev_addr, 0, null, &device_size, &device);
-    if (st != 0) return .{ .err = st * 100 + 5 };
-    if (device == 0) return .{ .err = -3 };
+    if (device_name) |want| {
+        device = findInputDeviceByName(want);
+        if (device == 0) return .{ .err = -4 }; // named device absent — loud, never a silent default
+    } else {
+        var device_size: u32 = 4;
+        const dev_addr = AudioObjectPropertyAddress{ .selector = 0x64496E20, .scope = 0x676C6F62, .element = 0 }; // 'dIn '/'glob'
+        st = AudioObjectGetPropertyData(1, &dev_addr, 0, null, &device_size, &device);
+        if (st != 0) return .{ .err = st * 100 + 5 };
+        if (device == 0) return .{ .err = -3 };
+    }
     st = AudioUnitSetProperty(unit, 2000, 0, 0, &device, 4); // CurrentDevice
     if (st != 0) return .{ .err = st * 100 + 6 };
+    // Transparency: declare the capture source by name, every start. The
+    // device was resolved from a name pin or the system default — either
+    // way the operator never guesses which mic audio is actually flowing.
+    {
+        const pool2 = objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool2);
+        var dn: Id = null;
+        var dnsize: u32 = 8;
+        var dnaddr = AudioObjectPropertyAddress{ .selector = 0x6C6E616D, .scope = 0x676C6F62, .element = 0 };
+        if (AudioObjectGetPropertyData(device, &dnaddr, 0, null, &dnsize, @ptrCast(&dn)) == 0 and dn != null) {
+            var nbuf: [256]u8 = undefined;
+            if (CFStringGetCString(dn, &nbuf, nbuf.len, cf.kCFStringEncodingUTF8)) {
+                std.debug.print("mic input: {s} (id {d})\n", .{ std.mem.sliceTo(&nbuf, 0), device });
+            }
+        }
+    }
 
     var hw = std.mem.zeroes(ASBD);
     var hw_size: u32 = @sizeOf(ASBD);
