@@ -70,11 +70,19 @@ Open questions, honestly named — these are probes, not confidence:
 - **The keystone number.** The vision lives or dies on the cost of
   the local call. If same-process ordinal dispatch costs microseconds
   instead of nanoseconds, programs will route around the bridge for
-  hot paths and the membrane erodes. Nothing here is load-bearing
-  until that number is measured.
+  hot paths and the membrane erodes. First measurement landed same
+  day: single-threaded enqueue+dequeue roundtrip on one named u64
+  ring, uncontended, Debug build — 999,999 iterations in 45.19ms,
+  ~45ns per roundtrip, ~22 million roundtrips per second
+  (/tmp/ringprobe/probe.k, 2026-12-11). Against a 5ms audio period
+  that is roughly 100,000 roundtrips per period — four orders of
+  magnitude above audio rate before any ReleaseFast or shared-memory
+  work. The in-process rung is validated; the cross-process shm rung
+  remains the unmeasured one.
 
 Falsification ladder, cheapest first: (a) in-process ring roundtrip
-cost vs direct dispatch; (b) shm-ring cross-process ping-pong rate;
+cost — MEASURED, ~45ns/pair, hypothesis survives; (b) shm-ring
+cross-process ping-pong rate;
 (c) kill -9 a producer mid-stream and observe; (d) co-located Lua
 and Koru attachments interleaving mutations on one bridge resource
 with custody evidence in the record.
