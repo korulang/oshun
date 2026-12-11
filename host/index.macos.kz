@@ -1869,6 +1869,40 @@ var remote_faucet_pos: u64 = 0;
     return .{ .ok = converted.? };
 }
 
+// RMS energy of the most recent faucet samples — the remote-audio mirror of
+// mic.level, so the pill can show what the remote actually hears instead of
+// the desk mic's ring. Reads the tail of the faucet file directly; cheap at
+// pill repaint rates and honest by construction — it cannot report energy
+// the remote never captured.
+~pub tor remote.level { path: string<*>, window: i64 } -> f64
+~proc remote.level|zig {
+    const zbuf = std.heap.page_allocator.allocSentinel(u8, path.len, 0) catch @panic("host: OOM");
+    defer std.heap.page_allocator.free(zbuf);
+    @memcpy(zbuf, path);
+    const f = std.fs.cwd().openFile(zbuf, .{}) catch return 0.0;
+    defer f.close();
+    const size = f.getEndPos() catch return 0.0;
+    if (size == 0) return 0.0;
+    var want: u64 = @intCast(@max(0, @min(window, 16000)));
+    want *= 2; // s16le bytes
+    if (want > size) want = size - (size % 2);
+    want -= want % 2;
+    if (want == 0) return 0.0;
+    const raw = std.heap.page_allocator.alloc(u8, @intCast(want)) catch return 0.0;
+    defer std.heap.page_allocator.free(raw);
+    f.seekTo(size - want) catch return 0.0;
+    const got = f.readAll(raw) catch return 0.0;
+    var acc: f64 = 0;
+    var count: f64 = 0;
+    var i: usize = 0;
+    while (i + 1 < got) : (i += 2) {
+        const s = @as(f64, @floatFromInt(std.mem.readInt(i16, raw[i..][0..2], .little))) / 32768.0;
+        acc += s * s;
+        count += 1;
+    }
+    return if (count > 0) @sqrt(acc / count) else 0.0;
+}
+
 // ============================================================================
 // Paste delivery — the delivery half of dictation: NSPasteboard + a
 // synthesized Cmd+V into the focused app (unmute-dictation's
