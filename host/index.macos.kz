@@ -1973,6 +1973,32 @@ fn pasteTextProc(text: []const u8) ?[]const u8 {
     return .{ .ok = duped };
 }
 
+// One synthesized key tap (down+up) into the HID stream — the same AX
+// grant gate as paste, because CGEventPost is the mechanism. keycode is
+// the macOS virtual keycode (Return = 36); caller picks meaning.
+~pub tor key.tap { keycode: i64 }
+| ok
+| err string
+
+~proc key.tap|zig {
+    const pool = objc_autoreleasePoolPush();
+    defer objc_autoreleasePoolPop(pool);
+    if (!AXIsProcessTrusted()) {
+        _ = axTrustAsk();
+        return .{ .err = "host: accessibility denied — approve in System Settings > Privacy & Security > Accessibility" };
+    }
+    if (keycode < 0 or keycode > 255) return .{ .err = "host: keycode out of range" };
+    const kc: u16 = @intCast(keycode);
+    const kd = CGEventCreateKeyboardEvent(null, kc, true);
+    const ku = CGEventCreateKeyboardEvent(null, kc, false);
+    if (kd == null or ku == null) return .{ .err = "host: CGEventCreateKeyboardEvent returned null" };
+    CGEventPost(0, kd); // kCGHIDEventTap
+    CGEventPost(0, ku);
+    cf.CFRelease(kd);
+    cf.CFRelease(ku);
+    return .{ .ok = .{} };
+}
+
 // Forensics: write up to `max` drained output samples to `path` as 16kHz
 // f32le — the "is it zeros?" oracle without a WAV round-trip.
 ~pub tor mic.dump { mic: *Mic<live>, path: string<*>, max: i64 }
