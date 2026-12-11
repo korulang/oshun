@@ -55,6 +55,7 @@ fn processAtt(dec: ?*anyopaque, att: []const u8, att_handle: u16, out: anytype, 
     session_frames += 1;
     const bytes = std.mem.sliceAsBytes(pcm_buf[0..@intCast(n)]);
     out.writeAll(bytes) catch {};
+    out.flush() catch {};
     if (wav_file) |f| {
         f.seekFromEnd(0) catch {};
         f.writeAll(bytes) catch {};
@@ -156,9 +157,12 @@ pub fn main() !void {
     const device = args.next() orelse "C08SD0RX2330";
     var att_handle: u16 = 0x0035;
     var wav_path: ?[]const u8 = null;
+    var follow_path: []const u8 = "";
     while (args.next()) |a| {
         if (std.mem.eql(u8, a, "--wav")) {
             wav_path = args.next();
+        } else if (std.mem.eql(u8, a, "--follow")) {
+            follow_path = args.next() orelse "";
         } else {
             att_handle = try std.fmt.parseInt(u16, a, 0);
         }
@@ -200,7 +204,18 @@ pub fn main() !void {
     defer opus_decoder_destroy(dec);
     if (oerr != 0) return error.OpusInit;
 
-    const stdin = std.fs.File.stdin();
+    // Input source: stdin by default, or direct file-follow with
+    // `--follow <path>` — the bridge polls the capture file itself because
+    // every intermediary (tail -f into a pipe) is block-buffered stdio and
+    // holds live audio hostage for seconds at a time.
+    var follow_file: ?std.fs.File = null;
+    var input_file = std.fs.File.stdin();
+    if (follow_path.len > 0) {
+        const ff = std.fs.cwd().openFile(follow_path, .{}) catch return error.FollowOpen;
+        ff.seekFromEnd(0) catch {};
+        follow_file = ff;
+        input_file = ff;
+    }
 
     var out_buf: [8192]u8 = undefined;
     var out_w = std.fs.File.stdout().writer(&out_buf);
@@ -213,8 +228,12 @@ pub fn main() !void {
     var read_buf: [8192]u8 = undefined;
 
     while (true) {
-        const n = try stdin.read(&read_buf);
-        if (n == 0) break;
+        const n = try input_file.read(&read_buf);
+        if (n == 0) {
+            if (follow_file == null) break;
+            std.Thread.sleep(20 * std.time.ns_per_ms);
+            continue;
+        }
         var start: usize = 0;
         var i: usize = 0;
         while (i < n) : (i += 1) {
