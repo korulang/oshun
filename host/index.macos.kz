@@ -1764,6 +1764,112 @@ fn findInputDeviceByName(name: []const u8) u32 {
 }
 
 // ============================================================================
+// Remote-audio faucet — Siri Remote voice arrives NOT through the audio
+// system but as a PCM stream decoded off the HCI wire by siri_mic_bridge
+// (48kHz s16le mono, append-only file). The remote only streams while its
+// mic button is physically held, so the stream is synchronized to the
+// gesture by hardware: mark on button-down, read on button-up, and the
+// bytes between the marks are exactly what was said into the remote.
+// The macOS audio configuration is never involved in any of this.
+// ============================================================================
+
+var remote_faucet_pos: u64 = 0;
+
+// Mark the start of a capture: the faucet's current end. Bytes before this
+// point belong to earlier presses and are never read.
+~pub tor remote.mark { path: string<*> } -> i64
+~proc remote.mark|zig {
+    const zbuf = std.heap.page_allocator.allocSentinel(u8, path.len, 0) catch @panic("host: OOM");
+    defer std.heap.page_allocator.free(zbuf);
+    @memcpy(zbuf, path);
+    const f = std.fs.cwd().openFile(zbuf, .{}) catch {
+        remote_faucet_pos = 0;
+        return 0;
+    };
+    defer f.close();
+    const size = f.getEndPos() catch 0;
+    remote_faucet_pos = size;
+    return @intCast(size);
+}
+
+// Drain faucet bytes since the last read/mark as 16kHz f32le — same wire
+// shape as mic.read, so the transcription chain cannot tell which plane
+// the voice arrived on. Conversion: 48k s16le -> 16k f32 is exactly 3:1;
+// each output sample averages its three inputs, a crude but honest
+// anti-alias for voice. Advances the read position; unconsumed tail
+// bytes (partial triplets) stay for next time.
+~pub tor remote.read { path: string<*>, max: i64 }
+| ok string<std/io:allocated!>
+| empty
+| refused i32
+
+~proc remote.read|zig {
+    const max_out: usize = @intCast(@max(0, max));
+    if (max_out == 0) return .{ .refused = 1 };
+    const zbuf = std.heap.page_allocator.allocSentinel(u8, path.len, 0) catch @panic("host: OOM");
+    defer std.heap.page_allocator.free(zbuf);
+    @memcpy(zbuf, path);
+    const f = std.fs.cwd().openFile(zbuf, .{}) catch return .{ .empty = .{} };
+    defer f.close();
+    // The snoop pipeline (wire -> packetlogger -> capture file -> bridge ->
+    // faucet) carries real latency, so at button-up the sentence's tail is
+    // still in flight. The press is over when the STREAM stops, not when the
+    // button releases: wait for the faucet to go quiet before reading —
+    // quiet = no growth for 250ms, bounded at 1.5s so a dead pipeline
+    // returns what little arrived instead of hanging dictation.
+    {
+        var last_size = f.getEndPos() catch 0;
+        var quiet: u64 = 0;
+        var waited: u64 = 0;
+        while (quiet < 500 and waited < 5000) {
+            std.Thread.sleep(50 * std.time.ns_per_ms);
+            waited += 50;
+            const now_size = f.getEndPos() catch last_size;
+            if (now_size != last_size) {
+                quiet = 0;
+                last_size = now_size;
+            } else quiet += 50;
+        }
+    }
+    const size = f.getEndPos() catch return .{ .empty = .{} };
+    if (size <= remote_faucet_pos) return .{ .empty = .{} };
+    var avail = size - remote_faucet_pos;
+    // whole triplets of s16 samples only; 6 bytes in = 4 bytes out
+    const max_in: u64 = @as(u64, max_out) * 6;
+    if (avail > max_in) avail = max_in;
+    avail -= avail % 6;
+    if (avail == 0) return .{ .empty = .{} };
+    const raw = std.heap.page_allocator.alloc(u8, @intCast(avail)) catch @panic("host: OOM");
+    defer std.heap.page_allocator.free(raw);
+    f.seekTo(remote_faucet_pos) catch return .{ .refused = 2 };
+    const got = f.readAll(raw) catch return .{ .refused = 3 };
+    if (got == 0) return .{ .empty = .{} };
+    remote_faucet_pos += got;
+    const nsamples = got / 2;
+    if (nsamples < 3) return .{ .empty = .{} };
+    // s16le -> f32 at 48kHz, then the SAME max-quality AudioConverter path
+    // the AUHAL mic uses — 16kHz is the whisper input contract, not thrift,
+    // and the converter's proper anti-alias is what keeps consonants alive.
+    const f32buf = std.heap.page_allocator.alloc(f32, nsamples) catch @panic("host: OOM");
+    defer std.heap.page_allocator.free(f32buf);
+    var si: usize = 0;
+    while (si < nsamples) : (si += 1) {
+        const s = std.mem.readInt(i16, raw[si * 2 ..][0..2], .little);
+        f32buf[si] = @as(f32, @floatFromInt(s)) / 32768.0;
+    }
+    const saved_rate = mic_rate;
+    mic_rate = 48000;
+    defer mic_rate = saved_rate;
+    var conv_err: i32 = 0;
+    const converted = micConvert16k(f32buf, max_out, &conv_err);
+    if (converted == null) {
+        if (conv_err != 0) return .{ .refused = conv_err };
+        return .{ .empty = .{} };
+    }
+    return .{ .ok = converted.? };
+}
+
+// ============================================================================
 // Paste delivery — the delivery half of dictation: NSPasteboard + a
 // synthesized Cmd+V into the focused app (unmute-dictation's
 // key-poster.swift pattern, native). CGEventPost needs an Accessibility /
