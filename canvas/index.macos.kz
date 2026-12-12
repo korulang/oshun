@@ -2616,6 +2616,7 @@ fn overlayOrigin(width: f64, height: f64) NSPoint {
 ~pub tor window.hide { win: *Window<opened|active> }
 ~proc window.hide|zig {
     $mod.H.mark("window.hide.enter");
+    scStop();
     send1(void, Id, win.win, sel("orderOut:"), @as(Id, null));
     // The release arm runs transcription + rewrite inline before the pump
     // gets another turn. Without this flush the order-out sits in an
@@ -2755,9 +2756,9 @@ const CMTime = extern struct { value: i64, timescale: i32, flags: u32, epoch: i6
 // single-window spike scope; multi-window crop routing is a named gap.
 var desk_window_nsobj: Id = null;
 
-~pub tor desktop.watch { }
-
-~proc desktop.watch|zig {
+// The stream starter, shared by the explicit verb and draw.desktop's lazy
+// init. Idempotent — a live stream returns immediately.
+fn scStart() void {
     const pool = objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
     if (sc_stream != null) return;
@@ -2849,9 +2850,13 @@ var desk_window_nsobj: Id = null;
     std.debug.print("desktop.watch: capture started\n", .{});
 }
 
-~pub tor desktop.unwatch { }
+~pub tor desktop.watch { }
 
-~proc desktop.unwatch|zig {
+~proc desktop.watch|zig {
+    scStart();
+}
+
+fn scStop() void {
     if (sc_stream) |stream| {
         send1(void, ?*anyopaque, stream, sel("stopCaptureWithCompletionHandler:"), @as(?*anyopaque, null));
         send(void, stream, sel("release"));
@@ -2868,6 +2873,12 @@ var desk_window_nsobj: Id = null;
     sc_desk_tex_seq = 0;
 }
 
+~pub tor desktop.unwatch { }
+
+~proc desktop.unwatch|zig {
+    scStop();
+}
+
 // draw.desktop — paint the live desktop beneath the window into the frame,
 // cropped to the window's own screen region and visibly bent. Drawn FIRST,
 // it becomes the honest scene draw.capture copies and draw.frost frosts:
@@ -2875,6 +2886,7 @@ var desk_window_nsobj: Id = null;
 ~pub tor draw.desktop { f: *Frame<frame>, x: f64, y: f64, w: f64, h: f64 }
 
 ~proc draw.desktop|zig {
+    if (sc_stream == null) scStart();
     sc_lock.lock();
     const seq = sc_seq;
     const surf = sc_surface;
@@ -3107,6 +3119,7 @@ var desk_window_nsobj: Id = null;
 ~pub tor window.close { win: *Window<!opened|!active> }
 
 ~proc window.close|zig {
+    scStop();
     const pool = objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
     // The live_window singleton must not outlive its token — a view IMP
