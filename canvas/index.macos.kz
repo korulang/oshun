@@ -34,6 +34,10 @@
     exe.linkFramework("CoreText");
     exe.linkFramework("CoreGraphics");
     exe.linkFramework("IOKit");
+    exe.linkFramework("ScreenCaptureKit");
+    exe.linkFramework("CoreMedia");
+    exe.linkFramework("CoreVideo");
+    exe.linkFramework("IOSurface");
 }
 
 const std = @import("std");
@@ -65,6 +69,13 @@ const H = @import("root").koru_libs.koru_host;
 extern fn MTLCreateSystemDefaultDevice() callconv(.c) Id;
 extern fn objc_autoreleasePoolPush() callconv(.c) *anyopaque;
 extern fn objc_autoreleasePoolPop(*anyopaque) callconv(.c) void;
+extern fn CMSampleBufferGetImageBuffer(sbuf: ?*anyopaque) callconv(.c) ?*anyopaque;
+extern fn CVPixelBufferGetIOSurface(pbuf: ?*anyopaque) callconv(.c) ?*anyopaque;
+extern fn IOSurfaceGetWidth(sf: ?*anyopaque) callconv(.c) usize;
+extern fn IOSurfaceGetHeight(sf: ?*anyopaque) callconv(.c) usize;
+extern fn dispatch_queue_create(label: ?[*:0]const u8, attr: ?*anyopaque) callconv(.c) ?*anyopaque;
+extern var _NSConcreteGlobalBlock: u8;
+
 extern fn CGImageGetWidth(image: Id) callconv(.c) usize;
 extern fn CGImageGetHeight(image: Id) callconv(.c) usize;
 extern fn CFDataCreate(allocator: ?*anyopaque, bytes: ?[*]const u8, length: usize) callconv(.c) Id;
@@ -368,6 +379,7 @@ const msl_src: [:0]const u8 =
     \\                             texture2d<float> images [[texture(1)]],
     \\                             texture2d<float> scene [[texture(2)]],
     \\                             texture2d<float> paths [[texture(3)]],
+    \\                             texture2d<float> desk [[texture(4)]],
     \\                             constant float &ftime [[buffer(2)]]) {
     \\    Inst i = insts[in.inst];
     \\    if (in.world.x < i.clip.x || in.world.y < i.clip.y || in.world.x > i.clip.z || in.world.y > i.clip.w)
@@ -423,6 +435,21 @@ const msl_src: [:0]const u8 =
     \\        float4 c = paths.sample(s, in.uv);
     \\        c.rgb /= max(c.a, 1e-5);
     \\        return c * i.color * clip_cover;
+    \\    }
+    \\    if (i.kind == 13.0) {
+    \\        // Desktop lens — the live ScreenCaptureKit texture (texture(4)),
+    \\        // cropped to the window's screen region. i.uv carries the crop
+    \\        // (x,y,w,h normalized, top-origin). Barrel + magnify make the
+    \\        // sampling visible; frost/dome above do the material work.
+    \\        constexpr sampler ds(filter::linear, address::clamp_to_edge);
+    \\        float2 lp = (in.world - i.rect.xy) / max(i.rect.zw, float2(1e-4));
+    \\        float2 centered = lp - 0.5;
+    \\        float rr = length(centered);
+    \\        float barrel = 1.0 + 0.9 * rr * rr;
+    \\        float2 local = centered * barrel * 0.86 + 0.5;
+    \\        float2 suv = i.uv.xy + local * i.uv.zw;
+    \\        float3 c = desk.sample(ds, suv).rgb;
+    \\        return float4(c, i.color.a) * clip_cover;
     \\    }
     \\    if (i.kind == 5.0) {
     \\        // Liquid glass — glisse's whole-face optics (MIT,
@@ -784,6 +811,7 @@ const inst_gradient_radial: f32 = 9;
 const inst_pathtex: f32 = 10;
 const inst_bloom: f32 = 11;
 const inst_dome: f32 = 12;
+const inst_desktop: f32 = 13;
 // NOTE: the native arm (index.koru-native.kz) does not implement kinds 8/9 yet.
 // A native consumer calling draw.gradient refuses at compile, not silently.
 
@@ -855,6 +883,10 @@ fn instFlush(f: *Frame) void {
     // to record before a capture, so nothing samples a stale slot.
     send2(void, Id, u64, f.encoder, sel("setFragmentTexture:atIndex:"), f.scene_tex.* orelse f.images.texture, 2);
     send2(void, Id, u64, f.encoder, sel("setFragmentTexture:atIndex:"), f.paths_img.texture, 3);
+    // texture(4) is the live desktop capture (desktop.watch). When no
+    // stream has delivered a frame the image atlas stands in — kind-13
+    // draws no-op before the first surface, so nothing samples it.
+    send2(void, Id, u64, f.encoder, sel("setFragmentTexture:atIndex:"), sc_desk_tex orelse f.images.texture, 4);
     send4(void, u64, u64, u64, u64, f.encoder, sel("drawPrimitives:vertexStart:vertexCount:instanceCount:"), 4, 0, 4, n);
     f.flushed.* += n;
     f.insts.clearRetainingCapacity();
@@ -2376,6 +2408,7 @@ const WcResult = union(enum) { win: *Window, err: []const u8 };
 // Chrome (policy, title bar, ordering, responders, observers) is the
 // caller's — window.open wants Regular+key, window.overlay wants neither.
 fn windowCore(wobj: Id, width: i32, height: i32) WcResult {
+    desk_window_nsobj = wobj;
     const device = MTLCreateSystemDefaultDevice();
     if (device == null) {
         return .{ .err = "metal: MTLCreateSystemDefaultDevice returned null" };
@@ -2607,6 +2640,300 @@ fn overlayOrigin(width: f64, height: f64) NSPoint {
 // Schedule the Siri Remote listener for a headless agent — frames calls
 // hidEnsure() on entry already; a tray-only host.run needs it scheduled
 // explicitly or remote events never arrive.
+// ============================================================================
+// Desktop capture — ScreenCaptureKit through the ObjC runtime, same style as
+// the rest of this file: runtime-built delegate class, one global block for
+// the shareable-content completion, IOSurface zero-copy into a Metal texture.
+// desktop.watch starts the stream; draw.desktop paints the region of the
+// desktop beneath the window, distorted, so frost/dome above frost the REAL
+// desktop rather than the alpha-composite illusion.
+//
+// Spike gaps, named not hidden:
+//   - capture lifecycle is manual for now (watch/unwatch) — the summon
+//     wiring (show starts, hide stops) belongs to the consumer this round.
+//   - first display only; multi-display cropping is unmeasured.
+//   - incomplete-frame status filtering is skipped — the IOSurface null
+//     check is the only gate. If corruption frames appear, that is why.
+//   - TCC needs a signed .app identity; a bare /tmp binary is denied.
+// ============================================================================
+
+var sc_lock: std.Thread.Mutex = .{};
+var sc_surface: ?*anyopaque = null; // retained IOSurface, latest complete frame
+var sc_seq: u64 = 0;
+var sc_desk_tex: Id = null;
+var sc_desk_tex_seq: u64 = 0;
+var sc_stream: Id = null;
+var sc_content: Id = null;
+var sc_share_done: bool = false;
+var sc_share_error: Id = null;
+var sc_output_class: ?objc.Class = null;
+var sc_queue: ?*anyopaque = null;
+
+fn impStreamDidOutput(self: Id, _cmd: SEL, stream: Id, sampleBuffer: ?*anyopaque, outputType: c_long) callconv(.c) void {
+    _ = self;
+    _ = _cmd;
+    _ = stream;
+    if (outputType != 0) return; // SCStreamOutputTypeScreen
+    if (sampleBuffer == null) return;
+    const pb = CMSampleBufferGetImageBuffer(sampleBuffer) orelse return;
+    const surf = CVPixelBufferGetIOSurface(pb) orelse return;
+    _ = cf.CFRetain(surf);
+    sc_lock.lock();
+    if (sc_surface) |old| cf.CFRelease(old);
+    sc_surface = surf;
+    sc_seq +%= 1;
+    sc_lock.unlock();
+}
+
+fn impStreamDidStop(self: Id, _cmd: SEL, stream: Id, err: Id) callconv(.c) void {
+    _ = self;
+    _ = _cmd;
+    _ = stream;
+    if (err != null) std.debug.print("desktop.watch: stream stopped with error\n", .{});
+}
+
+fn ensureSCOutputClass() ?objc.Class {
+    if (sc_output_class) |c| return c;
+    const sup: objc.Class = @ptrCast(cls("NSObject"));
+    const c = objc.objc_allocateClassPair(sup, "KoruSCOutput", 0) orelse return null;
+    _ = objc.class_addMethod(c, sel("stream:didOutputSampleBuffer:ofType:"), @ptrCast(&impStreamDidOutput), "v@:@@q");
+    _ = objc.class_addMethod(c, sel("stream:didStopWithError:"), @ptrCast(&impStreamDidStop), "v@:@@");
+    objc.objc_registerClassPair(c);
+    sc_output_class = c;
+    return c;
+}
+
+// The one global block — no captures, never released, so the stack/global
+// block ABI questions never come up. ScreenCaptureKit's shareable-content
+// completion fires on a private queue; the verb spins the runloop until it
+// lands, so either answer (main or background) is covered.
+const ShareableBlock = extern struct {
+    isa: ?*anyopaque,
+    flags: c_int,
+    reserved: c_int,
+    invoke: *const fn (*ShareableBlock, Id, Id) callconv(.c) void,
+    descriptor: *const ShareableBlockDesc,
+};
+const ShareableBlockDesc = extern struct { reserved: c_ulong, size: c_ulong };
+
+fn shareableInvoke(blk: *ShareableBlock, content: Id, err: Id) callconv(.c) void {
+    _ = blk;
+    if (content != null) {
+        if (sc_content != null) cf.CFRelease(sc_content);
+        sc_content = @ptrCast(@constCast(cf.CFRetain(content)));
+    }
+    sc_share_error = err;
+    sc_share_done = true;
+}
+
+var sc_block_desc = ShareableBlockDesc{ .reserved = 0, .size = @sizeOf(ShareableBlock) };
+var sc_block = ShareableBlock{
+    .isa = @ptrCast(@constCast(&_NSConcreteGlobalBlock)),
+    .flags = 1 << 28, // BLOCK_IS_GLOBAL
+    .reserved = 0,
+    .invoke = shareableInvoke,
+    .descriptor = &sc_block_desc,
+};
+
+fn streamDoneInvoke(blk: *ShareableBlock, err: Id, unused: Id) callconv(.c) void {
+    _ = blk;
+    _ = unused;
+    if (err != null) std.debug.print("desktop.watch: startCapture completed with error\n", .{});
+}
+var sc_done_desc = ShareableBlockDesc{ .reserved = 0, .size = @sizeOf(ShareableBlock) };
+var sc_done_block = ShareableBlock{
+    .isa = @ptrCast(@constCast(&_NSConcreteGlobalBlock)),
+    .flags = 1 << 28,
+    .reserved = 0,
+    .invoke = streamDoneInvoke,
+    .descriptor = &sc_done_desc,
+};
+
+const CMTime = extern struct { value: i64, timescale: i32, flags: u32, epoch: i64 };
+
+// The window whose screen region draw.desktop crops. Set in windowCore —
+// single-window spike scope; multi-window crop routing is a named gap.
+var desk_window_nsobj: Id = null;
+
+~pub tor desktop.watch { }
+
+~proc desktop.watch|zig {
+    const pool = objc_autoreleasePoolPush();
+    defer objc_autoreleasePoolPop(pool);
+    if (sc_stream != null) return;
+
+    sc_share_done = false;
+    sc_share_error = null;
+    send3(void, bool, bool, ?*anyopaque, cls("SCShareableContent"), sel("getShareableContentExcludingDesktopWindows:onScreenWindowsOnly:completionHandler:"), false, true, @ptrCast(&sc_block));
+    var spins: u32 = 0;
+    while (!sc_share_done and spins < 500) : (spins += 1) {
+        const rl = send(Id, cls("NSRunLoop"), sel("currentRunLoop"));
+        const mode = send1(Id, ?[*:0]const u8, cls("NSString"), sel("stringWithUTF8String:"), "NSDefaultRunLoopMode");
+        const date = send1(Id, f64, cls("NSDate"), sel("dateWithTimeIntervalSinceNow:"), 0.01);
+        _ = send2(bool, Id, Id, rl, sel("runMode:beforeDate:"), mode, date);
+    }
+    if (!sc_share_done or sc_content == null) {
+        std.debug.print("desktop.watch: shareable content never arrived (timed out or denied)\n", .{});
+        return;
+    }
+    if (sc_share_error != null) {
+        std.debug.print("desktop.watch: shareable content error — screen recording denied?\n", .{});
+        return;
+    }
+
+    const displays = send(Id, sc_content, sel("displays"));
+    if (send(u64, displays, sel("count")) == 0) {
+        std.debug.print("desktop.watch: no displays\n", .{});
+        return;
+    }
+    const display = send1(Id, u64, displays, sel("objectAtIndex:"), 0);
+
+    // Exclude OUR APPLICATION by pid — the window-list variant raced the
+    // overlay's own creation (watch runs before the window exists, so there
+    // was nothing to exclude, and the capture swallowed the lens itself).
+    // The application exclusion holds no matter when our windows appear.
+    const apps = send(Id, sc_content, sel("applications"));
+    const na = send(u64, apps, sel("count"));
+    const excl = send(Id, cls("NSMutableArray"), sel("array"));
+    const empty = send(Id, cls("NSArray"), sel("array"));
+    const mypid = std.c.getpid();
+    var ai: u64 = 0;
+    while (ai < na) : (ai += 1) {
+        const app = send1(Id, u64, apps, sel("objectAtIndex:"), ai);
+        const pid = send(i32, app, sel("processID"));
+        if (pid == mypid) send1(void, Id, excl, sel("addObject:"), app);
+    }
+
+    const filter = send3(Id, Id, Id, Id, send(Id, cls("SCContentFilter"), sel("alloc")), sel("initWithDisplay:excludingApplications:exceptingWindows:"), display, excl, empty);
+    if (filter == null) {
+        std.debug.print("desktop.watch: filter init failed\n", .{});
+        return;
+    }
+
+    const scale = blk: {
+        const screen = send(Id, cls("NSScreen"), sel("mainScreen"));
+        if (screen != null) break :blk send(f64, screen, sel("backingScaleFactor"));
+        break :blk 1.0;
+    };
+    const dw = send(i64, display, sel("width"));
+    const dh = send(i64, display, sel("height"));
+    const cfg = send(Id, send(Id, cls("SCStreamConfiguration"), sel("alloc")), sel("init"));
+    send1(void, i64, cfg, sel("setWidth:"), @as(i64, @intFromFloat(@as(f64, @floatFromInt(dw)) * scale)));
+    send1(void, i64, cfg, sel("setHeight:"), @as(i64, @intFromFloat(@as(f64, @floatFromInt(dh)) * scale)));
+    const cmtime = CMTime{ .value = 1, .timescale = 30, .flags = 1, .epoch = 0 };
+    send1(void, CMTime, cfg, sel("setMinimumFrameInterval:"), cmtime);
+    send1(void, u64, cfg, sel("setQueueDepth:"), 4);
+    send1(void, u32, cfg, sel("setPixelFormat:"), 0x42475241); // 'BGRA'
+    send1(void, bool, cfg, sel("setShowsCursor:"), false);
+    send1(void, bool, cfg, sel("setCapturesAudio:"), false);
+
+    const clsout = ensureSCOutputClass() orelse {
+        std.debug.print("desktop.watch: output class registration failed\n", .{});
+        return;
+    };
+    const delegate = send(Id, send(Id, @ptrCast(clsout), sel("alloc")), sel("init"));
+    const stream = send3(Id, Id, Id, Id, send(Id, cls("SCStream"), sel("alloc")), sel("initWithFilter:configuration:delegate:"), filter, cfg, delegate);
+    if (stream == null) {
+        std.debug.print("desktop.watch: stream init failed\n", .{});
+        return;
+    }
+    if (sc_queue == null) sc_queue = dispatch_queue_create("dev.koru.desktop.capture", null);
+    var adderr: Id = null;
+    _ = send4(bool, Id, i64, ?*anyopaque, *Id, stream, sel("addStreamOutput:type:sampleHandlerQueue:error:"), delegate, 0, sc_queue, &adderr);
+    if (adderr != null) {
+        std.debug.print("desktop.watch: addStreamOutput error\n", .{});
+        return;
+    }
+    send1(void, ?*anyopaque, stream, sel("startCaptureWithCompletionHandler:"), @as(?*anyopaque, @ptrCast(&sc_done_block)));
+    sc_stream = stream;
+    std.debug.print("desktop.watch: capture started\n", .{});
+}
+
+~pub tor desktop.unwatch { }
+
+~proc desktop.unwatch|zig {
+    if (sc_stream) |stream| {
+        send1(void, ?*anyopaque, stream, sel("stopCaptureWithCompletionHandler:"), @as(?*anyopaque, null));
+        send(void, stream, sel("release"));
+        sc_stream = null;
+    }
+    sc_lock.lock();
+    if (sc_surface) |old| cf.CFRelease(old);
+    sc_surface = null;
+    sc_lock.unlock();
+    if (sc_desk_tex != null) {
+        send(void, sc_desk_tex, sel("release"));
+        sc_desk_tex = null;
+    }
+    sc_desk_tex_seq = 0;
+}
+
+// draw.desktop — paint the live desktop beneath the window into the frame,
+// cropped to the window's own screen region and visibly bent. Drawn FIRST,
+// it becomes the honest scene draw.capture copies and draw.frost frosts:
+// the lens pipeline needs no surgery, only ordering.
+~pub tor draw.desktop { f: *Frame<frame>, x: f64, y: f64, w: f64, h: f64 }
+
+~proc draw.desktop|zig {
+    sc_lock.lock();
+    const seq = sc_seq;
+    const surf = sc_surface;
+    if (surf != null) _ = cf.CFRetain(surf);
+    sc_lock.unlock();
+    if (surf == null) return; // no frame yet — nothing to paint
+    defer cf.CFRelease(surf);
+
+    if (seq != sc_desk_tex_seq) {
+        const tw = IOSurfaceGetWidth(surf);
+        const th = IOSurfaceGetHeight(surf);
+        const tdesc = send4(
+            Id, u64, u64, u64, bool,
+            cls("MTLTextureDescriptor"),
+            sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),
+            80, tw, th, false,
+        );
+        send1(void, u64, tdesc, sel("setUsage:"), 1); // ShaderRead
+        const tex = send3(Id, Id, ?*anyopaque, u64, f.device, sel("newTextureWithDescriptor:iosurface:plane:"), tdesc, surf, 0);
+        if (tex != null) {
+            if (sc_desk_tex != null) send(void, sc_desk_tex, sel("release"));
+            sc_desk_tex = tex;
+            sc_desk_tex_seq = seq;
+        }
+    }
+    if (sc_desk_tex == null) return;
+
+    // Crop: the window's frame in screen points, normalized into the
+    // captured display. Texture rows are top-origin; AppKit frames are
+    // bottom-origin — same math the screenlens probe proved.
+    var crop = [4]f32{ 0, 0, 1, 1 };
+    if (desk_window_nsobj != null) {
+        const wf = send(NSRect, desk_window_nsobj, sel("frame"));
+        const screen = send(Id, cls("NSScreen"), sel("mainScreen"));
+        if (screen != null) {
+            const sf = send(NSRect, screen, sel("frame"));
+            const cx = (wf.origin.x - sf.origin.x) / sf.size.width;
+            const top = sf.size.height - (wf.origin.y - sf.origin.y) - wf.size.height;
+            const cy = top / sf.size.height;
+            const cw = wf.size.width / sf.size.width;
+            const ch = wf.size.height / sf.size.height;
+            crop = .{ @floatCast(cx), @floatCast(cy), @floatCast(cw), @floatCast(ch) };
+        }
+    }
+
+    instPush(f, .{
+        .rect = .{ @floatCast(x), @floatCast(y), @floatCast(w), @floatCast(h) },
+        .color = .{ 1, 1, 1, 1 },
+        .border_color = .{ 0, 0, 0, 0 },
+        .uv = crop,
+        .clip = curClip(f),
+        .radius = 0,
+        .border_width = 0,
+        .kind = inst_desktop,
+        .clip_round = clipRound(f),
+        .silk = .{ 0, 0, 0, 0 },
+    });
+}
+
 ~pub tor remote.watch { }
 ~proc remote.watch|zig {
     hidEnsure();
