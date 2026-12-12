@@ -66,6 +66,16 @@ AX/Input-Monitoring for the host terminal.
   wrong-type/OSStatus outcomes. `ax.system` calls `ensureApp()` because
   direct AX messaging needs the process WindowServer connection even
   when TCC trust is already true.
+- `desktop.watch`/`desktop.unwatch`/`draw.desktop` — ScreenCaptureKit
+  through the ObjC runtime (runtime-built SCStreamOutput delegate, one
+  global block for shareable content, IOSurface zero-copy → Metal
+  texture(4)). draw.desktop paints the window's own screen region
+  (kind 13, barrel-bent) BEFORE draw.capture so frost/dome/bloom frost
+  the REAL desktop. Watch AFTER the window exists (application exclusion
+  is read at watch time); summon = watch, hide = unwatch. Verified by
+  canvas/tests/desktop_probe.k — needs a signed .app identity to pass
+  TCC (`frag-permission-identity-is-interaction-surface-not-packaging`).
+  Native arm unimplemented; first display only.
 - `drain_paused` in host — nested pump (frames inside a host.run arm)
   owns the drain while it runs; set/cleared by `frames`.
 - `live_win`/`frame_cb` now cleared on window.close / frames exit —
