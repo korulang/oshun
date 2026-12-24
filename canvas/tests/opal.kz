@@ -1,0 +1,11 @@
+// Compiled into Commander so the launch directory does not affect the material.
+~pub tor source {} -> string
+~proc source|zig {
+    return @embedFile("Opal.metal");
+}
+
+// Opt-in native replay exercises the actual input mailbox and draw path.
+~pub tor replay {} -> i64
+~proc replay|zig {
+    return if (@import("std").posix.getenv("OMNI_OPAL_REPLAY") != null) 1 else 0;
+}
