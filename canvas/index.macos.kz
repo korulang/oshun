@@ -2113,6 +2113,7 @@ fn ensureViewClass() ?objc.Class {
 
 // The ObjC objects a live window needs every frame, carried in one token.
 pub const Window = struct {
+    wake: ?WakeLayer = null,
     app: Id,
     win: Id,
     layer: Id,
@@ -3244,6 +3245,7 @@ fn sampleDesktop(f: *Frame) bool {
     if (live_win == win) live_win = null;
     send(void, win.win, sel("close"));
     send(void, win.win, sel("release"));
+    if (win.wake) |*layer| layer.deinit();
     if (win.scene_tex != null) send(void, win.scene_tex, sel("release"));
     win.insts.deinit(std.heap.page_allocator);
     win.text.deinit();
@@ -3259,6 +3261,12 @@ fn sampleDesktop(f: *Frame) bool {
 // borrow (same shape as raylib's window.fps), keeps the semantic honest: the
 // stored color is applied to every frame's attachment.
 // ============================================================================
+
+~pub tor window.dark { win: *Window<opened|active> }
+~proc window.dark|zig {
+    const appearance = send1(Id, Id, cls("NSAppearance"), sel("appearanceNamed:"), WakeLayer.string("NSAppearanceNameDarkAqua"));
+    send1(void, Id, win.win, sel("setAppearance:"), appearance);
+}
 
 ~pub tor window.clear.color { win: *Window<opened|active>, r: f32, g: f32, b: f32 }
 
@@ -3514,6 +3522,111 @@ var pxbuf_len: usize = 0;
 // Drawing — every draw call borrows the frame handle, so it can only appear
 // inside a `! frame` body, where it records into the live render encoder.
 // ============================================================================
+
+// Window-local two-pass background. The caller owns the Metal source.
+// Keep the velocity and displacement across finish changes and live resize.
+const WakeLayer = struct {
+    flow: Id,
+    paint: Id,
+    field: Id,
+    next: Id,
+    epoch: f64,
+    last: f64 = 0,
+    previous: ?[2]f32 = null,
+
+    const Params = extern struct {
+        size: [2]f32, time: f32, dt: f32,
+        start: [2]f32, end: [2]f32, gain: f32, finish: f32,
+    };
+
+    fn string(bytes: []const u8) Id {
+        const ref = cf.CFStringCreateWithBytes(null, bytes.ptr, @intCast(bytes.len), cf.kCFStringEncodingUTF8, 0) orelse @panic("Metal string");
+        return send(Id, @ptrCast(@constCast(ref)), sel("autorelease"));
+    }
+
+    fn pipeline(device: Id, lib: Id, name: []const u8, format: u64) Id {
+        const vert = send1(Id, Id, lib, sel("newFunctionWithName:"), string("fullQuad"));
+        const frag = send1(Id, Id, lib, sel("newFunctionWithName:"), string(name));
+        defer send(void, vert, sel("release"));
+        defer send(void, frag, sel("release"));
+        const desc = send(Id, cls("MTLRenderPipelineDescriptor"), sel("new"));
+        defer send(void, desc, sel("release"));
+        send1(void, Id, desc, sel("setVertexFunction:"), vert);
+        send1(void, Id, desc, sel("setFragmentFunction:"), frag);
+        const att = send1(Id, u64, send(Id, desc, sel("colorAttachments")), sel("objectAtIndexedSubscript:"), 0);
+        send1(void, u64, att, sel("setPixelFormat:"), format);
+        var err: Id = null;
+        return send2(Id, Id, *Id, device, sel("newRenderPipelineStateWithDescriptor:error:"), desc, &err) orelse @panic("Metal wake pipeline");
+    }
+
+    fn init(device: Id, source: []const u8) WakeLayer {
+        var err: Id = null;
+        const lib = send3(Id, Id, Id, *Id, device, sel("newLibraryWithSource:options:error:"), string(source), null, &err) orelse {
+            const msg = send([*:0]const u8, send(Id, err, sel("localizedDescription")), sel("UTF8String"));
+            @panic(std.mem.span(msg));
+        };
+        defer send(void, lib, sel("release"));
+        const desc = send4(Id, u64, u64, u64, bool, cls("MTLTextureDescriptor"), sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 115, 512, 320, false);
+        send1(void, u64, desc, sel("setUsage:"), 5);
+        send1(void, u64, desc, sel("setStorageMode:"), 2);
+        return .{
+            .flow = pipeline(device, lib, "flow", 115),
+            .paint = pipeline(device, lib, "paint", 80),
+            .field = send1(Id, Id, device, sel("newTextureWithDescriptor:"), desc) orelse @panic("Metal wake texture"),
+            .next = send1(Id, Id, device, sel("newTextureWithDescriptor:"), desc) orelse @panic("Metal wake texture"),
+            .epoch = CACurrentMediaTime(),
+        };
+    }
+
+    fn deinit(self: *WakeLayer) void {
+        for ([_]Id{self.flow, self.paint, self.field, self.next}) |obj| send(void, obj, sel("release"));
+    }
+
+    fn pass(self: *WakeLayer, f: *Frame, dst: Id, state: Id, params: *const Params) void {
+        send(void, f.encoder, sel("endEncoding"));
+        const desc = send(Id, cls("MTLRenderPassDescriptor"), sel("renderPassDescriptor"));
+        const att = send1(Id, u64, send(Id, desc, sel("colorAttachments")), sel("objectAtIndexedSubscript:"), 0);
+        send1(void, Id, att, sel("setTexture:"), dst);
+        send1(void, u64, att, sel("setLoadAction:"), 0);
+        send1(void, u64, att, sel("setStoreAction:"), 1);
+        f.encoder = send1(Id, Id, f.cmd, sel("renderCommandEncoderWithDescriptor:"), desc);
+        send1(void, Id, f.encoder, sel("setRenderPipelineState:"), state);
+        send3(void, *const Params, u64, u64, f.encoder, sel("setFragmentBytes:length:atIndex:"), params, @sizeOf(Params), 0);
+        send2(void, Id, u64, f.encoder, sel("setFragmentTexture:atIndex:"), self.field, 0);
+        send3(void, u64, u64, u64, f.encoder, sel("drawPrimitives:vertexStart:vertexCount:"), 3, 0, 3);
+    }
+
+    fn draw(self: *WakeLayer, window: Id, f: *Frame, finish: i64) void {
+        const now = CACurrentMediaTime();
+        const view = send(Id, window, sel("contentView"));
+        const point = send(NSPoint, window, sel("mouseLocationOutsideOfEventStream"));
+        const p = send2(NSPoint, NSPoint, Id, view, sel("convertPoint:fromView:"), point, null);
+        const size = send(NSRect, view, sel("bounds")).size;
+        const uv = [2]f32{ @floatCast(p.x / size.width), @floatCast(1 - p.y / size.height) };
+        const inside = send(bool, window, sel("isKeyWindow")) and uv[0] >= 0 and uv[0] <= 1 and uv[1] >= 0 and uv[1] <= 1;
+        const params = Params{
+            .size = .{ @floatFromInt(send(u64, f.target, sel("width"))), @floatFromInt(send(u64, f.target, sel("height"))) },
+            .time = @floatCast(now - self.epoch),
+            .dt = if (self.last == 0) -1 else @floatCast(@min(now - self.last, 0.05)),
+            .start = if (inside) self.previous orelse uv else uv,
+            .end = uv,
+            .gain = if (send(u64, cls("NSEvent"), sel("pressedMouseButtons")) & 1 == 1) 2.2 else 1,
+            .finish = @floatFromInt(finish),
+        };
+        self.last = now;
+        self.previous = if (inside) uv else null;
+        self.pass(f, self.next, self.flow, &params);
+        std.mem.swap(Id, &self.field, &self.next);
+        self.pass(f, f.target, self.paint, &params);
+    }
+};
+
+// First draw in a window frame. The source is fixed for the window lifetime.
+~pub tor draw.wake { win: *Window<opened|active>, f: *Frame<frame>, source: string, finish: i64 }
+~proc draw.wake|zig {
+    if (win.wake == null) win.wake = WakeLayer.init(win.device, source);
+    win.wake.?.draw(win.win, f, finish);
+}
 
 ~pub tor draw.triangle { f: *Frame<frame> }
 

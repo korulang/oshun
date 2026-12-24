@@ -24,9 +24,10 @@ import std/store
 import std/string
 import std/io
 import app/omni_img
+import app/opal
 import libs/components
 
-std/store:new(world) { frame: 0[i64], caret: 0[i64], face: 0[i64], drift: 1[i64], remote: 0[i64], hi: 0[i64], cmdv: 0[i64], hubv: 0[i64], foci: 10[i64], fscan: 0[i64], fwrap: 0[i64], mic: 0[i64] }
+std/store:new(world) { replay: 0[i64], finish: 0[i64], frame: 0[i64], caret: 0[i64], face: 0[i64], drift: 1[i64], remote: 0[i64], hi: 0[i64], cmdv: 0[i64], hubv: 0[i64], foci: 10[i64], fscan: 0[i64], fwrap: 0[i64], mic: 0[i64] }
 
 // The solved view — the rects clay hands back each frame. Stores take one
 // scalar type per table, so the f64 geometry lives in its own store.
@@ -79,6 +80,9 @@ std/store:insert(res) { slot: 0, alive: 0, kind: 0, tex: 0, born: 0, touched: 0,
                 |> libs/clay:init(width: 960.0, height: 640.0)
                     | cl h |> libs/canvas:window.open(width: 960, height: 640, title: "omni — commander")
                         | win w |> libs/canvas:window.clear.color(win: w, r: 0.10, g: 0.10, b: 0.15)
+                            |> libs/canvas:window.dark(win: w)
+                            |> app/opal:replay() : check
+                            |> std/store:stored { world.replay: check }
                             |> libs/canvas:font.load(win: w, path: "/tmp/archivo/Archivo_Black/ArchivoBlack-Regular.ttf")
                                 | font fnt |> std/store:stored { world.face: fnt }
                                 | err e |> std/io:print.ln("font failed: {{ e:s }}")
@@ -96,8 +100,9 @@ std/store:insert(res) { slot: 0, alive: 0, kind: 0, tex: 0, born: 0, touched: 0,
                                             | error e |> std/io:print.ln("voice cmd: {{ e.message:s }}")
                                         | drained |> _
                                     |> libs/canvas:window.size(win: w) : sz
-                                    // The room.
-                                    |> libs/canvas:draw.roundrect(f, x: 0.0, y: 0.0, sz.w, sz.h, radius: 0.0, r: 0.91, g: 0.85, b: 0.72, a: 1.0)
+                                    // Both finishes share a single elastic field.
+                                    |> app/opal:source() : material
+                                    |> libs/canvas:draw.wake(win: w, f, source: material, world.finish)
                                     // The chrome is solved: a dock tree — wordmark band top,
                                     // commander strip bottom, custody plane fill — and the
                                     // commands it hands back are the rects everything reads.
@@ -125,7 +130,8 @@ std/store:insert(res) { slot: 0, alive: 0, kind: 0, tex: 0, born: 0, touched: 0,
                                     // The bridge's presence — hidden until the boot layer is
                                     // dismissed, so it never crowds the remote on open.
                                     |> if (world.hubv == 1)
-                                        | then |> libs/components:hub(win: w, f, text: "omni", cx: view.planex + view.planew / 2.0, cy: view.planey + view.planeh * 0.48, r: view.planeh * 0.10, glow: 0.12 + 0.6 * if (world.frame % 140 < 70) @as(f64, @floatFromInt(world.frame % 140)) / 70.0 else @as(f64, @floatFromInt(140 - world.frame % 140)) / 70.0)
+                                        | then |> libs/canvas:draw.roundrect(f, x: view.planex + view.planew / 2.0 - 25.0, y: view.planey + view.planeh * 0.58 + 5.0, w: 50.0, h: 25.0, radius: 12.5, r: 0.93, g: 0.94, b: 0.98, a: 0.94)
+                                            |> libs/components:hub(win: w, f, text: "omni", cx: view.planex + view.planew / 2.0, cy: view.planey + view.planeh * 0.48, r: view.planeh * 0.10, glow: 0.12 + 0.6 * if (world.frame % 140 < 70) @as(f64, @floatFromInt(world.frame % 140)) / 70.0 else @as(f64, @floatFromInt(140 - world.frame % 140)) / 70.0)
                                     // Element lifecycle — a row past its ttl dies; keypress kills too.
                                     |> std/store:query(el)
                                         ! query e
@@ -138,18 +144,20 @@ std/store:insert(res) { slot: 0, alive: 0, kind: 0, tex: 0, born: 0, touched: 0,
                                             |> if (e.alive == 1)
                                                 | then |> if (e.kind == 1)
                                                     | then |> if (world.remote > 0)
-                                                        | then |> libs/components:remote(f, tex: world.remote, cx: view.planex + view.planew / 2.0, cy: view.planey + view.planeh * 0.44, h: view.planeh * 0.67, glow: 0.12 + 0.6 * if (world.frame % 140 < 70) @as(f64, @floatFromInt(world.frame % 140)) / 70.0 else @as(f64, @floatFromInt(140 - world.frame % 140)) / 70.0)
+                                                        | then |> libs/components:remote(f, tex: world.remote, cx: view.planex + view.planew / 2.0, cy: view.planey + view.planeh * 0.44, h: view.planeh * 0.67, glow: if (world.finish == 0) @as(f64, 0.0) else 0.12 + 0.6 * if (world.frame % 140 < 70) @as(f64, @floatFromInt(world.frame % 140)) / 70.0 else @as(f64, @floatFromInt(140 - world.frame % 140)) / 70.0)
                                             |> if (e.alive == 1)
                                                 | then |> if (e.kind == 2)
                                                     | then |> if (world.face > 0)
-                                                        | then |> libs/components:wordmark(win: w, f, world.face, text: "omni", size: 26.0, cx: view.topx + view.topw / 2.0, y: view.topy + 20.0, r: 0.16, g: 0.12, b: 0.08, a: 0.55)
+                                                        | then |> libs/components:wordmark(win: w, f, world.face, text: "omni", size: 26.0, cx: view.topx + view.topw / 2.0, y: view.topy + 20.0, r: if (world.finish == 0) @as(f64, 0.065) else 0.98, g: if (world.finish == 0) @as(f64, 0.08) else 0.98, b: if (world.finish == 0) @as(f64, 0.12) else 1.0, a: 1.0)
                                             |> if (e.alive == 1)
                                                 | then |> if (e.kind == 3)
-                                                    | then |> libs/components:caption(win: w, f, text: "siri remote", cx: view.planex + view.planew / 2.0, y: view.planey + view.planeh * 0.82, a: 0.12 + 0.6 * if (world.frame % 140 < 70) @as(f64, @floatFromInt(world.frame % 140)) / 70.0 else @as(f64, @floatFromInt(140 - world.frame % 140)) / 70.0)
+                                                    | then |> libs/canvas:draw.roundrect(f, x: view.planex + view.planew / 2.0 - 48.0, y: view.planey + view.planeh * 0.82 - 6.0, w: 96.0, h: 28.0, radius: 14.0, r: 0.05, g: 0.06, b: 0.09, a: 0.82)
+                                                        |> libs/components:wordmark(win: w, f, face: 0, text: "Siri Remote", size: 13.0, cx: view.planex + view.planew / 2.0, y: view.planey + view.planeh * 0.82, r: 0.98, g: 0.98, b: 1.0, a: 1.0)
                                     // Hold-to-talk: the mic button's HID event already lands here;
                                     // its audio rides the HCI-snoop bridge into /tmp/omni_remote_mic.wav.
                                     |> if (world.mic == 1)
-                                        | then |> libs/components:caption(win: w, f, text: "listening", cx: view.planex + view.planew / 2.0, y: view.planey + view.planeh * 0.10, a: 0.35 + 0.5 * if (world.frame % 60 < 30) @as(f64, @floatFromInt(world.frame % 60)) / 30.0 else @as(f64, @floatFromInt(60 - world.frame % 60)) / 30.0)
+                                        | then |> libs/canvas:draw.roundrect(f, x: view.planex + view.planew / 2.0 - 48.0, y: view.planey + view.planeh * 0.10 - 6.0, w: 96.0, h: 28.0, radius: 14.0, r: 0.05, g: 0.06, b: 0.09, a: 0.82)
+                                            |> libs/components:wordmark(win: w, f, face: 0, text: "Listening", size: 13.0, cx: view.planex + view.planew / 2.0, y: view.planey + view.planeh * 0.10, r: 0.98, g: 0.98, b: 1.0, a: 1.0)
                                     // The custody plane — the surface draws what the bridge says lives.
                                     // Orbit: a mint seeds the card at the hub with an outward fling,
                                     // then a damped spring pulls it toward its slot's anchor on the
@@ -201,22 +209,45 @@ std/store:insert(res) { slot: 0, alive: 0, kind: 0, tex: 0, born: 0, touched: 0,
                                                         | then |> libs/components:waveform(f, r.slot, x: r.rx + 10.0 * r.s, y: r.ry + 10.0 * r.s, w: r.rw - 20.0 * r.s, h: r.rh - 20.0 * r.s, a: (1.0 - 0.5 * r.t) * 0.9)
                                                     |> app/omni_img:res-id(r.slot) : hid
                                                         |> if (r.alive == 1)
-                                                            | then |> libs/canvas:draw.text(f, x: r.rx + 6.0 * r.s, y: r.ry + r.rh + 4.0, size: 11.0, r: 0.16, g: 0.12, b: 0.08, a: (1.0 - 0.5 * r.t) * 0.8, text: hid)
+                                                            | then |> libs/canvas:draw.roundrect(f, x: r.rx + 6.0 * r.s - 5.0, y: r.ry + r.rh + 1.0, w: 62.0, h: 20.0, radius: 7.0, r: 0.05, g: 0.06, b: 0.09, a: 0.88)
+                                                                |> libs/canvas:draw.text(f, x: r.rx + 6.0 * r.s, y: r.ry + r.rh + 4.0, size: 11.0, r: 0.98, g: 0.98, b: 1.0, a: 1.0, text: hid)
                                     // The commander strip — hidden at boot; Tab reveals and toggles it.
                                     |> if (world.cmdv == 1)
-                                        | then |> libs/canvas:draw.rect(f, x: view.stripx, y: view.stripy, w: view.stripw, h: view.striph, r: 0.16, g: 0.12, b: 0.08, a: 0.92)
-                                            |> libs/canvas:draw.text(f, x: view.stripx + 30.0, y: view.stripy + 22.0, size: 20.0, r: 0.91, g: 0.85, b: 0.72, a: 1.0, text: "> ")
+                                        | then |> libs/canvas:draw.rect(f, x: view.stripx, y: view.stripy, w: view.stripw, h: view.striph, r: 0.05, g: 0.06, b: 0.09, a: 0.95)
+                                            |> libs/canvas:draw.text(f, x: view.stripx + 30.0, y: view.stripy + 22.0, size: 20.0, r: 0.93, g: 0.94, b: 0.98, a: 1.0, text: "> ")
                                             |> libs/canvas:text.offset(win: w, text: "> ", size: 20.0, face: 0, index: 2) : px
-                                            |> libs/canvas:draw.text(f, x: view.stripx + 30.0 + px, y: view.stripy + 22.0, size: 20.0, r: 0.91, g: 0.85, b: 0.72, a: 1.0, text: txt.data)
+                                            |> libs/canvas:draw.text(f, x: view.stripx + 30.0 + px, y: view.stripy + 22.0, size: 20.0, r: 0.93, g: 0.94, b: 0.98, a: 1.0, text: txt.data)
                                             |> libs/canvas:text.offset(win: w, text: txt.data, size: 20.0, face: 0, index: world.caret) : cx
                                             |> libs/canvas:draw.rect(f, x: view.stripx + 30.0 + px + cx, y: view.stripy + 24.0, w: 1.5, h: 24.0, r: 0.95, g: 0.85, b: 0.4, a: 1.0)
-                                            |> libs/canvas:draw.text(f, x: view.stripx + view.stripw - 380.0, y: view.stripy + 28.0, size: 12.0, r: 0.91, g: 0.85, b: 0.72, a: 0.6, text: status.data)
+                                            |> libs/canvas:draw.text(f, x: view.stripx + view.stripw - 380.0, y: view.stripy + 28.0, size: 12.0, r: 0.93, g: 0.94, b: 0.98, a: 0.85, text: status.data)
+                                    // The same two 68-point hit areas are used below.
+                                    |> libs/canvas:draw.panel(f, x: 16.0, y: 14.0, w: 142.0, h: 36.0, radius: 18.0, r: 0.055, g: 0.064, b: 0.095, a: 0.94, bw: 1.0, br: 0.8, bg: 0.85, bb: 1.0, ba: 0.28)
+                                    |> libs/canvas:draw.roundrect(f, x: if (world.finish == 0) @as(f64, 19.0) else 87.0, y: 17.0, w: 68.0, h: 30.0, radius: 15.0, r: 0.28, g: 0.31, b: 0.40, a: 1.0)
+                                    |> libs/components:wordmark(win: w, f, face: 0, text: "Milk", size: 13.0, cx: 53.0, y: 24.0, r: 0.98, g: 0.98, b: 1.0, a: 1.0)
+                                    |> libs/components:wordmark(win: w, f, face: 0, text: "Opal", size: 13.0, cx: 121.0, y: 24.0, r: 0.98, g: 0.98, b: 1.0, a: 1.0)
+                                    |> if (world.replay == 1 and world.frame == 65)
+                                        | then |> libs/canvas:input.mouse(x: 121.0, y: 32.0)
+                                    |> if (world.replay == 1 and world.frame == 80)
+                                        | then |> libs/canvas:window.snap(path: "/tmp/omni_opal_boot.bmp")
+                                    |> if (world.replay == 1 and world.frame == 90)
+                                        | then |> libs/canvas:input.key(code: 48)
+                                    |> if (world.replay == 1 and world.frame == 105)
+                                        | then |> libs/canvas:window.snap(path: "/tmp/omni_opal_hub.bmp")
+                                    |> if (world.replay == 1 and world.frame == 115)
+                                        | then |> libs/canvas:input.mouse(x: 53.0, y: 32.0)
+                                    |> if (world.replay == 1 and world.frame == 130)
+                                        | then |> libs/canvas:window.snap(path: "/tmp/omni_milk_hub.bmp")
+                                    |> if (world.replay == 1 and world.frame == 135)
+                                        | then |> libs/canvas:input.key(code: 53)
                                     |> if (world.frame == 60)
                                         | then |> libs/canvas:window.snap(path: "/tmp/omni_cmd_t60.bmp")
                                     |> if (world.frame == 200)
                                         | then |> libs/canvas:window.snap(path: "/tmp/omni_cmd_minted.bmp")
                                     |> if (world.frame == 600)
                                         | then |> libs/canvas:window.snap(path: "/tmp/omni_cmd_t600.bmp")
+                                ! mouse-down m
+                                    |> if (m.y >= 17.0 and m.y <= 47.0 and m.x >= 19.0 and m.x <= 155.0)
+                                        | then |> std/store:stored { world.finish: if (m.x < 87.0) 0 else 1 }
                                 ! key-down k when k.chars.len > 0
                                     |> std/string:len(s: txt) : n
                                         |> std/string:substring(s: txt, start: 0, end: @as(usize, @intCast(world.caret)))
