@@ -1634,7 +1634,7 @@ var g_metal_batch = false;
     if (g_metal_paths) {
         if (fill.a != 0) {
             flattenPath(pd, ctmOf(f), &g_flat_pts, &g_flat_counts);
-            if (eo) metalDrawTrisEO(f, fill) else metalDrawTris(f, g_flat_pts.items, fill, eo);
+            metalFillContours(f, fill, eo);
         }
         if (strk.a != 0) metalStrokeTris(f, pd, sw, strk);
     } else {
@@ -2045,19 +2045,20 @@ fn metalDrawTris(f: *Frame, pts: []const f64, col: Col, evenodd: bool) void {
     flattenPath(pd, ctmOf(f), &g_flat_pts, &g_flat_counts);
     const col = colOf(r, g, b, a);
     if (col.a == 0) return;
-    // evenodd contours: earClip assumes simple polygons; evenodd handled by
-    // clipCov? No — evenodd needs winding-aware triangulation. v1: earClip
-    // per contour + rely on contour orientation? Honest v1: treat each
-    // contour independently (nonzero-style union of contours) — evenodd
-    // holes need subtraction, named delta for v1.
-    metalDrawTris(f, g_flat_pts.items, col, evenodd != 0);
+    metalFillContours(f, col, evenodd != 0);
 }
 
-// ---- evenodd via stencil parity -----------------------------------------
-// Two extra pipelines: S = color-write-off + stencil invert (parity mask);
-// T = color + stencil-test-equal-1 (emit fill only where odd coverage).
-// Nonzero winding stays on the union-tri path (named delta: winding holes).
+fn metalFillContours(f: *Frame, col: Col, evenodd: bool) void {
+    if (!evenodd and g_flat_counts.items.len == 1) {
+        metalDrawTris(f, g_flat_pts.items, col, false);
+    } else {
+        metalStencilFill(f, col, evenodd);
+    }
+}
 
+// Stencil8 holds parity (invert) or signed winding modulo 256. Both
+// rules cover exactly the samples with a nonzero stencil value.
+var mtl_dsWinding: MTLId = null;
 var mtl_pipeS: MTLId = null;
 var mtl_pipeT: MTLId = null;
 var mtl_dsParity: MTLId = null;
@@ -2074,21 +2075,24 @@ fn mtlStencilDesc(cmp: u64, passOp: u64) MTLId {
     return sd;
 }
 
-fn mtlEnsureEO() bool {
+fn mtlEnsureStencil() bool {
     if (mtl_pipeT != null) return true;
     if (!mtlEnsure()) return false;
     const pool = objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
-    // stencil states: parity = Always/Invert; test = Equal/Keep
+    const dsdW = mtlSend(MTLId, mtlCls("MTLDepthStencilDescriptor"), mtlSel("new"));
+    mtlSend1(void, MTLId, dsdW, mtlSel("setFrontFaceStencil:"), mtlStencilDesc(7, 6)); // IncrementWrap
+    mtlSend1(void, MTLId, dsdW, mtlSel("setBackFaceStencil:"), mtlStencilDesc(7, 7)); // DecrementWrap
+    mtl_dsWinding = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newDepthStencilStateWithDescriptor:"), dsdW);
     const dsdP = mtlSend(MTLId, mtlCls("MTLDepthStencilDescriptor"), mtlSel("new"));
     mtlSend1(void, MTLId, dsdP, mtlSel("setFrontFaceStencil:"), mtlStencilDesc(7, 5)); // Always, Invert
     mtlSend1(void, MTLId, dsdP, mtlSel("setBackFaceStencil:"), mtlStencilDesc(7, 5));
     mtl_dsParity = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newDepthStencilStateWithDescriptor:"), dsdP);
     const dsdT = mtlSend(MTLId, mtlCls("MTLDepthStencilDescriptor"), mtlSel("new"));
-    mtlSend1(void, MTLId, dsdT, mtlSel("setFrontFaceStencil:"), mtlStencilDesc(3, 0)); // Equal, Keep
-    mtlSend1(void, MTLId, dsdT, mtlSel("setBackFaceStencil:"), mtlStencilDesc(3, 0));
+    mtlSend1(void, MTLId, dsdT, mtlSel("setFrontFaceStencil:"), mtlStencilDesc(5, 0)); // NotEqual, Keep
+    mtlSend1(void, MTLId, dsdT, mtlSel("setBackFaceStencil:"), mtlStencilDesc(5, 0));
     mtl_dsTest = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newDepthStencilStateWithDescriptor:"), dsdT);
-    if (mtl_dsParity == null or mtl_dsTest == null) return false;
+    if (mtl_dsWinding == null or mtl_dsParity == null or mtl_dsTest == null) return false;
     // pipelines: rebuild pdesc-equivalent for each
     const mkPipe = struct {
         fn go(dev: MTLId, lib: MTLId, writeMask: u64, ds: MTLId) MTLId {
@@ -2114,19 +2118,22 @@ fn mtlEnsureEO() bool {
     return mtl_pipeS != null and mtl_pipeT != null;
 }
 
-// evenodd fill: pass1 stencil parity over all tris, pass2 emit where odd.
-fn metalDrawTrisEO(f: *Frame, col: Col) void {
-    if (g_metal_batch and f.clip_depth == 0) {
-        // batch eo seg: tris appended now, stencil sub-passes at flush
-        if (!mtlEnsureEO()) @panic("canvas: metal eo pipeline failed");
-        var tris = std.ArrayList(u32).empty;
-        defer tris.deinit(std.heap.page_allocator);
-        var base: usize = 0;
-        for (g_flat_counts.items) |nc| {
-            if (nc >= 3) earClip(g_flat_pts.items[base * 2 .. base * 2 + nc * 2], nc, @intCast(base), &tris);
-            base += nc;
+fn metalStencilFill(f: *Frame, col: Col, evenodd: bool) void {
+    if (!mtlEnsureStencil()) @panic("canvas: metal stencil pipeline failed");
+    // Directed fans preserve the original contour orientation. Overlap
+    // outside a concavity cancels, as do oppositely wound inner contours.
+    var tris = std.ArrayList(u32).empty;
+    defer tris.deinit(std.heap.page_allocator);
+    var base: u32 = 0;
+    for (g_flat_counts.items) |nc| {
+        var i: u32 = 1;
+        while (i + 1 < nc) : (i += 1) {
+            tris.appendSlice(std.heap.page_allocator, &.{ base, base + i, base + i + 1 }) catch @panic("canvas: OOM stencil fan");
         }
-        if (tris.items.len == 0) return;
+        base += @intCast(nc);
+    }
+    if (tris.items.len == 0) return;
+    if (g_metal_batch and f.clip_depth == 0) {
         const st: u32 = @intCast(g_mbatch.items.len);
         const ntri = tris.items.len / 3;
         const sa = (@as(f32, @floatFromInt(col.a)) / 255.0);
@@ -2152,24 +2159,13 @@ fn metalDrawTrisEO(f: *Frame, col: Col) void {
                 k += 1;
             }
         }
-        g_msegs.append(std.heap.page_allocator, .{ .start = st, .count = @intCast(ntri * 3), .kind = 1, .col = col }) catch {};
+        g_msegs.append(std.heap.page_allocator, .{ .start = st, .count = @intCast(ntri * 3), .kind = if (evenodd) 1 else 2, .col = col }) catch {};
         return;
     }
     mtlBatchFlush(f.px, f.w, f.h);
-    if (!mtlEnsureEO()) @panic("canvas: metal eo pipeline failed");
-    var tris = std.ArrayList(u32).empty;
-    defer tris.deinit(std.heap.page_allocator);
-    var base: usize = 0;
-    for (g_flat_counts.items) |nc| {
-        if (nc >= 3) earClip(g_flat_pts.items[base * 2 .. base * 2 + nc * 2], nc, @intCast(base), &tris);
-        base += nc;
-    }
-    if (tris.items.len == 0) return;
     const pool = objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
-    // 2x supersample: the per-call EO path is where glyph edges land;
-    // render at 2x, then box-downsample to the output pixel. This gives
-    // coverage AA without relying on MSAA pipeline support.
+    // Resolve a 4x4 grid of stencil samples per output pixel.
     const ow: u64 = f.w;
     const oh: u64 = f.h;
     const w: u64 = ow * 4;
@@ -2177,11 +2173,13 @@ fn metalDrawTrisEO(f: *Frame, col: Col) void {
     // color texture
     const tdesc = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 80, w, h, false);
     const tex = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newTextureWithDescriptor:"), tdesc);
+    defer mtlSend(void, tex, mtlSel("release"));
     // stencil texture (format 253, usage RenderTarget=4)
     const sdesc = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 253, w, h, false);
     mtlSend1(void, u64, sdesc, mtlSel("setUsage:"), @as(u64, 4));
     const stex = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newTextureWithDescriptor:"), sdesc);
-    if (tex == null or stex == null) @panic("canvas: metal eo texture failed");
+    defer mtlSend(void, stex, mtlSel("release"));
+    if (tex == null or stex == null) @panic("canvas: metal stencil texture failed");
     // vertex buffer (same as union path)
     const ntri = tris.items.len / 3;
     const nv = ntri * 3;
@@ -2209,9 +2207,8 @@ fn metalDrawTrisEO(f: *Frame, col: Col) void {
         }
     }
     const mbuf = mtlSend3(MTLId, [*]const u8, u64, u64, mtl_dev, mtlSel("newBufferWithBytes:length:options:"), @ptrCast(vbuf.ptr), nv * @sizeOf(MVtx), @as(u64, 0));
-    // pass 1: stencil parity — depth/stencil only, no color attachment needed?
-    // Render pass requires colorAttachments[0].texture may be null; use tex
-    // with writes masked off anyway (belt & suspenders).
+    defer mtlSend(void, mbuf, mtlSel("release"));
+    // Accumulate coverage with color writes masked off.
     const rpd1 = mtlSend(MTLId, mtlCls("MTLRenderPassDescriptor"), mtlSel("renderPassDescriptor"));
     const a1 = mtlSend(MTLId, rpd1, mtlSel("colorAttachments"));
     const aa1 = mtlSend1(MTLId, u64, a1, mtlSel("objectAtIndexedSubscript:"), @as(u64, 0));
@@ -2225,11 +2222,11 @@ fn metalDrawTrisEO(f: *Frame, col: Col) void {
     const cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer"));
     const enc = mtlSend1(MTLId, MTLId, cb, mtlSel("renderCommandEncoderWithDescriptor:"), rpd1);
     mtlSend1(void, MTLId, enc, mtlSel("setRenderPipelineState:"), mtl_pipeS);
-    mtlSend1(void, MTLId, enc, mtlSel("setDepthStencilState:"), mtl_dsParity);
+    mtlSend1(void, MTLId, enc, mtlSel("setDepthStencilState:"), if (evenodd) mtl_dsParity else mtl_dsWinding);
     mtlSend3(void, MTLId, u64, u64, enc, mtlSel("setVertexBuffer:offset:atIndex:"), mbuf, @as(u64, 0), @as(u64, 0));
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, nv));
     mtlSend(void, enc, mtlSel("endEncoding"));
-    // pass 2: emit fill where stencil==1 — fullscreen tri, col uniform
+    // pass 2: emit fill where stencil!=0 — fullscreen tri, col uniform
     var fverts = [_]MVtx{
         .{ .x = -1, .y = -1, .p0 = 0, .p1 = 0, .r = 0, .g = 0, .b = 0, .a = 0 },
         .{ .x = 3, .y = -1, .p0 = 0, .p1 = 0, .r = 0, .g = 0, .b = 0, .a = 0 },
@@ -2243,6 +2240,7 @@ fn metalDrawTrisEO(f: *Frame, col: Col) void {
         fverts[fv].a = sa;
     }
     const fbuf = mtlSend3(MTLId, [*]const u8, u64, u64, mtl_dev, mtlSel("newBufferWithBytes:length:options:"), @ptrCast(&fverts), 3 * @sizeOf(MVtx), @as(u64, 0));
+    defer mtlSend(void, fbuf, mtlSel("release"));
     const rpd2 = mtlSend(MTLId, mtlCls("MTLRenderPassDescriptor"), mtlSel("renderPassDescriptor"));
     const a2 = mtlSend(MTLId, rpd2, mtlSel("colorAttachments"));
     const aa2 = mtlSend1(MTLId, u64, a2, mtlSel("objectAtIndexedSubscript:"), @as(u64, 0));
@@ -2250,14 +2248,14 @@ fn metalDrawTrisEO(f: *Frame, col: Col) void {
     mtlSend1(void, u64, aa2, mtlSel("setLoadAction:"), @as(u64, 2)); // clear (rewrites color att)
     const ds2 = mtlSend(MTLId, rpd2, mtlSel("stencilAttachment"));
     mtlSend1(void, MTLId, ds2, mtlSel("setTexture:"), stex);
-    mtlSend1(void, u64, ds2, mtlSel("setLoadAction:"), @as(u64, 1)); // LOAD parity
+    mtlSend1(void, u64, ds2, mtlSel("setLoadAction:"), @as(u64, 1)); // load stencil
     mtlSend1(void, u64, ds2, mtlSel("setStoreAction:"), @as(u64, 0)); // dontCare
     const CC2 = extern struct { red: f64, green: f64, blue: f64, alpha: f64 };
     mtlSend1(void, CC2, aa2, mtlSel("setClearColor:"), CC2{ .red = 0, .green = 0, .blue = 0, .alpha = 0 });
     const enc2 = mtlSend1(MTLId, MTLId, cb, mtlSel("renderCommandEncoderWithDescriptor:"), rpd2);
     mtlSend1(void, MTLId, enc2, mtlSel("setRenderPipelineState:"), mtl_pipeT);
     mtlSend1(void, MTLId, enc2, mtlSel("setDepthStencilState:"), mtl_dsTest);
-    mtlSend1(void, u64, enc2, mtlSel("setStencilReferenceValue:"), @as(u64, 1));
+    mtlSend1(void, u64, enc2, mtlSel("setStencilReferenceValue:"), @as(u64, 0));
     mtlSend3(void, MTLId, u64, u64, enc2, mtlSel("setVertexBuffer:offset:atIndex:"), fbuf, @as(u64, 0), @as(u64, 0));
     mtlSend3(void, u64, u64, u64, enc2, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, 3));
     mtlSend(void, enc2, mtlSel("endEncoding"));
@@ -2303,14 +2301,14 @@ fn metalDrawTrisEO(f: *Frame, col: Col) void {
 // batch contents always precede the next CPU-side write in op order.
 
 var g_mbatch = std.ArrayList(MVtx).empty;
-const MSeg = struct { start: u32, count: u32, kind: u8, col: Col }; // kind 0=solid 1=eo
+const MSeg = struct { start: u32, count: u32, kind: u8, col: Col }; // kind 0=solid 1=eo 2=winding
 var g_msegs = std.ArrayList(MSeg).empty;
 
 fn mtlBatchFlush(px: [*]u32, w: u32, h: u32) void {
     if (g_mbatch.items.len == 0) return;
     const pool = objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
-    if (!mtlEnsure() or !mtlEnsureEO()) @panic("canvas: metal device unavailable");
+    if (!mtlEnsure() or !mtlEnsureStencil()) @panic("canvas: metal device unavailable");
     const sw: u64 = w;
     const sh: u64 = h;
     const nv = g_mbatch.items.len;
@@ -2370,11 +2368,12 @@ fn mtlBatchFlush(px: [*]u32, w: u32, h: u32) void {
             mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, seg.start), @as(u64, seg.count));
             continue;
         }
-        // eo seg: flush open encoder, stencil parity pass, emit pass
+        // compound fill: flush open encoder, stencil pass, emit pass
         endEnc(enc); enc = null;
-        const e1 = beginPass(cb, tex, rtex, stex, true, true);
+        const e1 = beginPass(cb, tex, rtex, stex, true, !firstPass);
+        firstPass = false;
         mtlSend1(void, MTLId, e1, mtlSel("setRenderPipelineState:"), mtl_pipeS);
-        mtlSend1(void, MTLId, e1, mtlSel("setDepthStencilState:"), mtl_dsParity);
+        mtlSend1(void, MTLId, e1, mtlSel("setDepthStencilState:"), if (seg.kind == 1) mtl_dsParity else mtl_dsWinding);
         mtlSend3(void, MTLId, u64, u64, e1, mtlSel("setVertexBuffer:offset:atIndex:"), vbuf, @as(u64, 0), @as(u64, 0));
         mtlSend3(void, u64, u64, u64, e1, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, seg.start), @as(u64, seg.count));
         endEnc(e1);
@@ -2395,7 +2394,7 @@ fn mtlBatchFlush(px: [*]u32, w: u32, h: u32) void {
         const e2 = beginPass(cb, tex, rtex, stex, false, true);
         mtlSend1(void, MTLId, e2, mtlSel("setRenderPipelineState:"), mtl_pipeT);
         mtlSend1(void, MTLId, e2, mtlSel("setDepthStencilState:"), mtl_dsTest);
-        mtlSend1(void, u64, e2, mtlSel("setStencilReferenceValue:"), @as(u64, 1));
+        mtlSend1(void, u64, e2, mtlSel("setStencilReferenceValue:"), @as(u64, 0));
         mtlSend3(void, MTLId, u64, u64, e2, mtlSel("setVertexBuffer:offset:atIndex:"), fbuf, @as(u64, 0), @as(u64, 0));
         mtlSend3(void, u64, u64, u64, e2, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, 3));
         endEnc(e2);

@@ -1733,9 +1733,10 @@ fn findInputDeviceByName(name: []const u8) u32 {
     var count: f64 = 0;
     var i = @atomicLoad(usize, &mic_tail, .acquire);
     const head = @atomicLoad(usize, &mic_head, .acquire);
-    while (n > 0) : (n -= 1) {
+    // A freshly discarded ring has head == tail. Test before stepping
+    // backwards so the first repaint cannot replay the previous hold.
+    while (n > 0 and i != head) : (n -= 1) {
         i = (i + MIC_RING_CAP - 1) % MIC_RING_CAP;
-        if (i == head) break;
         const s = mic_ring[i];
         acc += s * s;
         count += 1;
@@ -1875,7 +1876,12 @@ var remote_faucet_pos: u64 = 0;
 // pill repaint rates and honest by construction — it cannot report energy
 // the remote never captured.
 ~pub tor remote.level { path: string<*>, window: i64 } -> f64
-~proc remote.level|zig {
+~proc remote.level|zig { return remoteLevel(path, window, false); }
+
+~pub tor remote.level-since-mark { path: string<*>, window: i64 } -> f64
+~proc remote.level-since-mark|zig { return remoteLevel(path, window, true); }
+
+fn remoteLevel(path: []const u8, window: i64, since_mark: bool) f64 {
     const zbuf = std.heap.page_allocator.allocSentinel(u8, path.len, 0) catch @panic("host: OOM");
     defer std.heap.page_allocator.free(zbuf);
     @memcpy(zbuf, path);
@@ -1885,7 +1891,10 @@ var remote_faucet_pos: u64 = 0;
     if (size == 0) return 0.0;
     var want: u64 = @intCast(@max(0, @min(window, 16000)));
     want *= 2; // s16le bytes
-    if (want > size) want = size - (size % 2);
+    // A held indicator may only sample bytes after remote.mark. Ordinary
+    // monitors can still sample the latest window independently of capture.
+    const available = if (since_mark) size -| remote_faucet_pos else size;
+    want = @min(want, available);
     want -= want % 2;
     if (want == 0) return 0.0;
     const raw = std.heap.page_allocator.alloc(u8, @intCast(want)) catch return 0.0;

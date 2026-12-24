@@ -69,6 +69,8 @@ const H = @import("root").koru_libs.koru_host;
 extern fn MTLCreateSystemDefaultDevice() callconv(.c) Id;
 extern fn objc_autoreleasePoolPush() callconv(.c) *anyopaque;
 extern fn objc_autoreleasePoolPop(*anyopaque) callconv(.c) void;
+extern fn CMSampleBufferGetSampleAttachmentsArray(sbuf: Id, create: u8) callconv(.c) Id;
+extern const SCStreamFrameInfoStatus: Id;
 extern fn CMSampleBufferGetImageBuffer(sbuf: ?*anyopaque) callconv(.c) ?*anyopaque;
 extern fn CVPixelBufferGetIOSurface(pbuf: ?*anyopaque) callconv(.c) ?*anyopaque;
 extern fn IOSurfaceGetWidth(sf: ?*anyopaque) callconv(.c) usize;
@@ -886,7 +888,7 @@ fn instFlush(f: *Frame) void {
     // texture(4) is the live desktop capture (desktop.watch). When no
     // stream has delivered a frame the image atlas stands in — kind-13
     // draws no-op before the first surface, so nothing samples it.
-    send2(void, Id, u64, f.encoder, sel("setFragmentTexture:atIndex:"), sc_desk_tex orelse f.images.texture, 4);
+    send2(void, Id, u64, f.encoder, sel("setFragmentTexture:atIndex:"), if (f.desktop) |sample| sample.texture else f.images.texture, 4);
     send4(void, u64, u64, u64, u64, f.encoder, sel("drawPrimitives:vertexStart:vertexCount:instanceCount:"), 4, 0, 4, n);
     f.flushed.* += n;
     f.insts.clearRetainingCapacity();
@@ -1990,7 +1992,7 @@ fn drawLiveFrame(win: *Window, cb: *const fn (*Frame) void) void {
     const enc = send1(Id, Id, buf, sel("renderCommandEncoderWithDescriptor:"), desc);
     send1(void, Id, enc, sel("setRenderPipelineState:"), win.pso);
     win.flushed = 0;
-    var f = Frame{ .encoder = enc, .cmd = buf, .target = tex, .scene_tex = &win.scene_tex, .captured = false, .device = win.device, .pso = win.pso, .pso_rect = win.pso_rect, .pso_inst = win.pso_inst, .pso_inst_add = win.pso_inst_add, .pso_tri = win.pso_tri, .vp_w = win.vp_w, .vp_h = win.vp_h, .insts = &win.insts, .flushed = &win.flushed, .clip_stack = undefined, .clip_depth = 0, .text = &win.text, .images = &win.images, .paths_img = &win.path_img, .time = @floatCast(CACurrentMediaTime()) };
+    var f = Frame{ .window = win.win, .encoder = enc, .cmd = buf, .target = tex, .scene_tex = &win.scene_tex, .captured = false, .device = win.device, .pso = win.pso, .pso_rect = win.pso_rect, .pso_inst = win.pso_inst, .pso_inst_add = win.pso_inst_add, .pso_tri = win.pso_tri, .vp_w = win.vp_w, .vp_h = win.vp_h, .insts = &win.insts, .flushed = &win.flushed, .clip_stack = undefined, .clip_depth = 0, .text = &win.text, .images = &win.images, .paths_img = &win.path_img, .time = @floatCast(CACurrentMediaTime()) };
     win.text.beginFrame();
     win.images.beginFrame();
     win.path_img.beginFrame();
@@ -2148,7 +2150,20 @@ pub const Window = struct {
 // encoder swapped into `encoder`, which is why the brackets must end
 // `f.encoder`, not their own local. `captured` flips so kind-6 draws can
 // refuse a pane recorded before its scene exists.
+// Borrowed for this frame only. The normalized crop is top-left oriented
+// in the full display texture. Never retain this value in scene state.
+pub const DesktopSample = struct {
+    texture: Id,
+    crop: [4]f32,
+    sequence: u64,
+    display: u32,
+};
+
 pub const Frame = struct {
+    window: Id = null,
+    desktop: ?DesktopSample = null,
+    desktop_attempted: bool = false,
+
     encoder: Id,
     cmd: Id,
     target: Id,
@@ -2179,6 +2194,11 @@ pub const Frame = struct {
     // Wall-clock seconds at frame start — the ambient clock materials
     // animate on. Stamped by whoever owns the frame.
     time: f32,
+
+    // A second renderer encoding directly must respect pending canvas draws.
+    pub fn flushInstances(self: *Frame) void {
+        instFlush(self);
+    }
 };
 
 // Pipeline: compile the MSL source, wire the descriptors, build the three
@@ -2408,7 +2428,6 @@ const WcResult = union(enum) { win: *Window, err: []const u8 };
 // Chrome (policy, title bar, ordering, responders, observers) is the
 // caller's — window.open wants Regular+key, window.overlay wants neither.
 fn windowCore(wobj: Id, width: i32, height: i32) WcResult {
-    desk_window_nsobj = wobj;
     const device = MTLCreateSystemDefaultDevice();
     if (device == null) {
         return .{ .err = "metal: MTLCreateSystemDefaultDevice returned null" };
@@ -2587,6 +2606,13 @@ fn overlayOrigin(width: f64, height: f64) NSPoint {
     return .{ .win = w };
 }
 
+// AppKit can outline a translucent silhouette even when its own pixels
+// fade smoothly. Let overlays that supply their own edges opt out.
+~pub tor window.shadow { win: *Window<opened|active>, enabled: bool }
+~proc window.shadow|zig {
+    send1(void, bool, win.win, sel("setHasShadow:"), enabled);
+}
+
 // Order the overlay in, recentered on the current main screen — orderFront
 // alone never activates the app or takes key status, so the user's focus
 // stays in the app they were dictating into.
@@ -2616,7 +2642,7 @@ fn overlayOrigin(width: f64, height: f64) NSPoint {
 ~pub tor window.hide { win: *Window<opened|active> }
 ~proc window.hide|zig {
     $mod.H.mark("window.hide.enter");
-    scStop();
+    if (sc_owner == win.win) scStop();
     send1(void, Id, win.win, sel("orderOut:"), @as(Id, null));
     // The release arm runs transcription + rewrite inline before the pump
     // gets another turn. Without this flush the order-out sits in an
@@ -2645,51 +2671,67 @@ fn overlayOrigin(width: f64, height: f64) NSPoint {
 // Desktop capture — ScreenCaptureKit through the ObjC runtime, same style as
 // the rest of this file: runtime-built delegate class, one global block for
 // the shareable-content completion, IOSurface zero-copy into a Metal texture.
-// desktop.watch starts the stream; draw.desktop paints the region of the
-// desktop beneath the window, distorted, so frost/dome above frost the REAL
-// desktop rather than the alpha-composite illusion.
-//
-// Spike gaps, named not hidden:
-//   - capture lifecycle is manual for now (watch/unwatch) — the summon
-//     wiring (show starts, hide stops) belongs to the consumer this round.
-//   - first display only; multi-display cropping is unmeasured.
-//   - incomplete-frame status filtering is skipped — the IOSurface null
-//     check is the only gate. If corruption frames appear, that is why.
-//   - TCC needs a signed .app identity; a bare /tmp binary is denied.
+// The first sampler on a visible frame starts capture, then pins one
+// texture and crop for every renderer borrowing that Frame. No CPU readback.
+// Single active window per process. Changing displays or hiding the owner
+// retires its stream. Offscreen frames have no desktop. A missing first
+// surface or denied permission leaves the sample absent.
 // ============================================================================
 
+var sc_owner: Id = null;
+var sc_display: u32 = 0;
+var sc_delegate: Id = null;
+var sc_source: Id = null; // protected by sc_lock, rejects late callbacks
 var sc_lock: std.Thread.Mutex = .{};
 var sc_surface: ?*anyopaque = null; // retained IOSurface, latest complete frame
 var sc_seq: u64 = 0;
 var sc_desk_tex: Id = null;
 var sc_desk_tex_seq: u64 = 0;
 var sc_stream: Id = null;
+// At most one content request in flight. A late response after a hide or
+// timeout must not be mistaken for the next window's display inventory.
+const ShareState = enum { idle, pending, cancelled, ready };
+var sc_share_state: ShareState = .idle;
 var sc_content: Id = null;
-var sc_share_done: bool = false;
-var sc_share_error: Id = null;
 var sc_output_class: ?objc.Class = null;
 var sc_queue: ?*anyopaque = null;
 
 fn impStreamDidOutput(self: Id, _cmd: SEL, stream: Id, sampleBuffer: ?*anyopaque, outputType: c_long) callconv(.c) void {
     _ = self;
     _ = _cmd;
-    _ = stream;
     if (outputType != 0) return; // SCStreamOutputTypeScreen
     if (sampleBuffer == null) return;
+    const items = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, 0) orelse return;
+    if (send(u64, items, sel("count")) == 0) return;
+    const attachment = send1(Id, u64, items, sel("objectAtIndex:"), 0);
+    const status = send1(Id, Id, attachment, sel("objectForKey:"), SCStreamFrameInfoStatus) orelse return;
+    const value = send(i64, status, sel("integerValue"));
+    if (value == 1) return; // SCFrameStatusIdle: the last frame is still current.
+    sc_lock.lock();
+    defer sc_lock.unlock();
+    if (stream != sc_source) return;
+    if (value != 0) {
+        if (sc_surface) |old| cf.CFRelease(old);
+        sc_surface = null;
+        return;
+    }
     const pb = CMSampleBufferGetImageBuffer(sampleBuffer) orelse return;
     const surf = CVPixelBufferGetIOSurface(pb) orelse return;
     _ = cf.CFRetain(surf);
-    sc_lock.lock();
     if (sc_surface) |old| cf.CFRelease(old);
     sc_surface = surf;
     sc_seq +%= 1;
-    sc_lock.unlock();
 }
 
 fn impStreamDidStop(self: Id, _cmd: SEL, stream: Id, err: Id) callconv(.c) void {
     _ = self;
     _ = _cmd;
-    _ = stream;
+    sc_lock.lock();
+    defer sc_lock.unlock();
+    if (stream != sc_source) return;
+    sc_source = null;
+    if (sc_surface) |old| cf.CFRelease(old);
+    sc_surface = null;
     if (err != null) std.debug.print("desktop.watch: stream stopped with error\n", .{});
 }
 
@@ -2719,12 +2761,14 @@ const ShareableBlockDesc = extern struct { reserved: c_ulong, size: c_ulong };
 
 fn shareableInvoke(blk: *ShareableBlock, content: Id, err: Id) callconv(.c) void {
     _ = blk;
-    if (content != null) {
-        if (sc_content != null) cf.CFRelease(sc_content);
-        sc_content = @ptrCast(@constCast(cf.CFRetain(content)));
+    sc_lock.lock();
+    defer sc_lock.unlock();
+    if (sc_share_state != .pending) {
+        sc_share_state = .idle;
+        return;
     }
-    sc_share_error = err;
-    sc_share_done = true;
+    if (err == null and content != null) sc_content = @ptrCast(@constCast(cf.CFRetain(content)));
+    sc_share_state = .ready;
 }
 
 var sc_block_desc = ShareableBlockDesc{ .reserved = 0, .size = @sizeOf(ShareableBlock) };
@@ -2736,13 +2780,19 @@ var sc_block = ShareableBlock{
     .descriptor = &sc_block_desc,
 };
 
-fn streamDoneInvoke(blk: *ShareableBlock, err: Id, unused: Id) callconv(.c) void {
+const DoneBlock = extern struct {
+    isa: ?*anyopaque,
+    flags: c_int,
+    reserved: c_int,
+    invoke: *const fn (*DoneBlock, Id) callconv(.c) void,
+    descriptor: *const ShareableBlockDesc,
+};
+fn streamDoneInvoke(blk: *DoneBlock, err: Id) callconv(.c) void {
     _ = blk;
-    _ = unused;
     if (err != null) std.debug.print("desktop.watch: startCapture completed with error\n", .{});
 }
-var sc_done_desc = ShareableBlockDesc{ .reserved = 0, .size = @sizeOf(ShareableBlock) };
-var sc_done_block = ShareableBlock{
+var sc_done_desc = ShareableBlockDesc{ .reserved = 0, .size = @sizeOf(DoneBlock) };
+var sc_done_block = DoneBlock{
     .isa = @ptrCast(@constCast(&_NSConcreteGlobalBlock)),
     .flags = 1 << 28,
     .reserved = 0,
@@ -2752,48 +2802,69 @@ var sc_done_block = ShareableBlock{
 
 const CMTime = extern struct { value: i64, timescale: i32, flags: u32, epoch: i64 };
 
-// The window whose screen region draw.desktop crops. Set in windowCore —
-// single-window spike scope; multi-window crop routing is a named gap.
-var desk_window_nsobj: Id = null;
-
-// The stream starter, shared by the explicit verb and draw.desktop's lazy
-// init. Idempotent — a live stream returns immediately.
-fn scStart() void {
+fn scStart(window: Id) void {
+    if (window == null or !send(bool, window, sel("isVisible"))) return;
+    const screen = send(Id, window, sel("screen")) orelse return;
     const pool = objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
-    if (sc_stream != null) return;
-
-    sc_share_done = false;
-    sc_share_error = null;
+    const key = send1(Id, ?[*:0]const u8, cls("NSString"), sel("stringWithUTF8String:"), "NSScreenNumber");
+    const number = send1(Id, Id, send(Id, screen, sel("deviceDescription")), sel("objectForKey:"), key) orelse return;
+    const target = send(u32, number, sel("unsignedIntValue"));
+    // Also latch failed requests until hide/unwatch. A denied request
+    // must not hit ScreenCaptureKit again on every animation tick.
+    if (sc_owner == window and sc_display == target) return;
+    scStop();
+    sc_lock.lock();
+    if (sc_share_state != .idle) {
+        sc_lock.unlock();
+        return;
+    }
+    sc_share_state = .pending;
+    sc_lock.unlock();
+    sc_display = target;
+    sc_owner = window;
     send3(void, bool, bool, ?*anyopaque, cls("SCShareableContent"), sel("getShareableContentExcludingDesktopWindows:onScreenWindowsOnly:completionHandler:"), false, true, @ptrCast(&sc_block));
     var spins: u32 = 0;
-    while (!sc_share_done and spins < 500) : (spins += 1) {
-        const rl = send(Id, cls("NSRunLoop"), sel("currentRunLoop"));
-        const mode = send1(Id, ?[*:0]const u8, cls("NSString"), sel("stringWithUTF8String:"), "NSDefaultRunLoopMode");
-        const date = send1(Id, f64, cls("NSDate"), sel("dateWithTimeIntervalSinceNow:"), 0.01);
-        _ = send2(bool, Id, Id, rl, sel("runMode:beforeDate:"), mode, date);
+    while (spins < 500) : (spins += 1) {
+        sc_lock.lock();
+        const pending = sc_share_state == .pending;
+        sc_lock.unlock();
+        if (!pending) break;
+        H.serviceRunLoopWait(0.01);
     }
-    if (!sc_share_done or sc_content == null) {
-        std.debug.print("desktop.watch: shareable content never arrived (timed out or denied)\n", .{});
+    if (sc_owner != window or sc_display != target) return;
+    sc_lock.lock();
+    if (sc_share_state == .pending) {
+        sc_share_state = .cancelled;
+    } else sc_share_state = .idle;
+    const content = sc_content;
+    sc_content = null;
+    sc_lock.unlock();
+    if (content == null) {
+        std.debug.print("desktop.watch: shareable content unavailable (timeout or permission denied)\n", .{});
         return;
     }
-    if (sc_share_error != null) {
-        std.debug.print("desktop.watch: shareable content error — screen recording denied?\n", .{});
-        return;
-    }
+    defer cf.CFRelease(content);
 
-    const displays = send(Id, sc_content, sel("displays"));
+    const displays = send(Id, content, sel("displays"));
     if (send(u64, displays, sel("count")) == 0) {
         std.debug.print("desktop.watch: no displays\n", .{});
         return;
     }
-    const display = send1(Id, u64, displays, sel("objectAtIndex:"), 0);
+    var idx: u64 = 0;
+    const display = while (idx < send(u64, displays, sel("count"))) : (idx += 1) {
+        const candidate = send1(Id, u64, displays, sel("objectAtIndex:"), idx);
+        if (send(u32, candidate, sel("displayID")) == target) break candidate;
+    } else {
+        std.debug.print("desktop.watch: window display unavailable\n", .{});
+        return;
+    };
 
     // Exclude OUR APPLICATION by pid — the window-list variant raced the
     // overlay's own creation (watch runs before the window exists, so there
     // was nothing to exclude, and the capture swallowed the lens itself).
     // The application exclusion holds no matter when our windows appear.
-    const apps = send(Id, sc_content, sel("applications"));
+    const apps = send(Id, content, sel("applications"));
     const na = send(u64, apps, sel("count"));
     const excl = send(Id, cls("NSMutableArray"), sel("array"));
     const empty = send(Id, cls("NSArray"), sel("array"));
@@ -2805,22 +2876,23 @@ fn scStart() void {
         if (pid == mypid) send1(void, Id, excl, sel("addObject:"), app);
     }
 
+    if (send(u64, excl, sel("count")) == 0) {
+        std.debug.print("desktop.watch: unable to exclude this application\n", .{});
+        return;
+    }
     const filter = send3(Id, Id, Id, Id, send(Id, cls("SCContentFilter"), sel("alloc")), sel("initWithDisplay:excludingApplications:exceptingWindows:"), display, excl, empty);
     if (filter == null) {
         std.debug.print("desktop.watch: filter init failed\n", .{});
         return;
     }
 
-    const scale = blk: {
-        const screen = send(Id, cls("NSScreen"), sel("mainScreen"));
-        if (screen != null) break :blk send(f64, screen, sel("backingScaleFactor"));
-        break :blk 1.0;
-    };
-    const dw = send(i64, display, sel("width"));
-    const dh = send(i64, display, sel("height"));
+    defer send(void, filter, sel("release"));
+    const scale = send(f64, screen, sel("backingScaleFactor"));
+    const bounds = send(NSRect, screen, sel("frame"));
     const cfg = send(Id, send(Id, cls("SCStreamConfiguration"), sel("alloc")), sel("init"));
-    send1(void, i64, cfg, sel("setWidth:"), @as(i64, @intFromFloat(@as(f64, @floatFromInt(dw)) * scale)));
-    send1(void, i64, cfg, sel("setHeight:"), @as(i64, @intFromFloat(@as(f64, @floatFromInt(dh)) * scale)));
+    defer send(void, cfg, sel("release"));
+    send1(void, i64, cfg, sel("setWidth:"), @intFromFloat(@round(bounds.size.width * scale)));
+    send1(void, i64, cfg, sel("setHeight:"), @intFromFloat(@round(bounds.size.height * scale)));
     const cmtime = CMTime{ .value = 1, .timescale = 30, .flags = 1, .epoch = 0 };
     send1(void, CMTime, cfg, sel("setMinimumFrameInterval:"), cmtime);
     send1(void, u64, cfg, sel("setQueueDepth:"), 4);
@@ -2833,6 +2905,7 @@ fn scStart() void {
         return;
     };
     const delegate = send(Id, send(Id, @ptrCast(clsout), sel("alloc")), sel("init"));
+    sc_delegate = delegate;
     const stream = send3(Id, Id, Id, Id, send(Id, cls("SCStream"), sel("alloc")), sel("initWithFilter:configuration:delegate:"), filter, cfg, delegate);
     if (stream == null) {
         std.debug.print("desktop.watch: stream init failed\n", .{});
@@ -2840,23 +2913,38 @@ fn scStart() void {
     }
     if (sc_queue == null) sc_queue = dispatch_queue_create("dev.koru.desktop.capture", null);
     var adderr: Id = null;
-    _ = send4(bool, Id, i64, ?*anyopaque, *Id, stream, sel("addStreamOutput:type:sampleHandlerQueue:error:"), delegate, 0, sc_queue, &adderr);
-    if (adderr != null) {
+    const added = send4(bool, Id, i64, ?*anyopaque, *Id, stream, sel("addStreamOutput:type:sampleHandlerQueue:error:"), delegate, 0, sc_queue, &adderr);
+    if (!added or adderr != null) {
+        send(void, stream, sel("release"));
         std.debug.print("desktop.watch: addStreamOutput error\n", .{});
         return;
     }
+    sc_lock.lock();
+    sc_source = stream;
+    sc_lock.unlock();
     send1(void, ?*anyopaque, stream, sel("startCaptureWithCompletionHandler:"), @as(?*anyopaque, @ptrCast(&sc_done_block)));
     sc_stream = stream;
-    std.debug.print("desktop.watch: capture started\n", .{});
+    std.debug.print("desktop.watch: capture requested\n", .{});
 }
 
 ~pub tor desktop.watch { }
 
 ~proc desktop.watch|zig {
-    scStart();
+    if (live_win) |win| scStart(win.win);
 }
 
 fn scStop() void {
+    sc_owner = null;
+    sc_display = 0;
+    sc_lock.lock();
+    sc_source = null;
+    if (sc_share_state == .pending) sc_share_state = .cancelled;
+    if (sc_share_state == .ready) {
+        if (sc_content) |content| cf.CFRelease(content);
+        sc_content = null;
+        sc_share_state = .idle;
+    }
+    sc_lock.unlock();
     if (sc_stream) |stream| {
         send1(void, ?*anyopaque, stream, sel("stopCaptureWithCompletionHandler:"), @as(?*anyopaque, null));
         send(void, stream, sel("release"));
@@ -2871,6 +2959,8 @@ fn scStop() void {
         sc_desk_tex = null;
     }
     sc_desk_tex_seq = 0;
+    if (sc_delegate != null) send(void, sc_delegate, sel("release"));
+    sc_delegate = null;
 }
 
 ~pub tor desktop.unwatch { }
@@ -2879,20 +2969,29 @@ fn scStop() void {
     scStop();
 }
 
-// draw.desktop — paint the live desktop beneath the window into the frame,
-// cropped to the window's own screen region and visibly bent. Drawn FIRST,
-// it becomes the honest scene draw.capture copies and draw.frost frosts:
-// the lens pipeline needs no surgery, only ordering.
-~pub tor draw.desktop { f: *Frame<frame>, x: f64, y: f64, w: f64, h: f64 }
+fn desktopCrop(wf: NSRect, sf: NSRect) [4]f32 {
+    return .{
+        @floatCast((wf.origin.x - sf.origin.x) / sf.size.width),
+        @floatCast((sf.size.height - (wf.origin.y - sf.origin.y) - wf.size.height) / sf.size.height),
+        @floatCast(wf.size.width / sf.size.width),
+        @floatCast(wf.size.height / sf.size.height),
+    };
+}
 
-~proc draw.desktop|zig {
-    if (sc_stream == null) scStart();
+// The first consumer fixes the result (including "not ready") until the
+// next frame. The Metal command buffer keeps bound resources alive on GPU.
+fn sampleDesktop(f: *Frame) bool {
+    if (f.desktop_attempted) return f.desktop != null;
+    f.desktop_attempted = true;
+    const window = f.window orelse return false;
+    scStart(window);
+    if (sc_owner != window or sc_stream == null) return false;
     sc_lock.lock();
     const seq = sc_seq;
     const surf = sc_surface;
     if (surf != null) _ = cf.CFRetain(surf);
     sc_lock.unlock();
-    if (surf == null) return; // no frame yet — nothing to paint
+    if (surf == null) return false; // no frame yet — nothing to paint
     defer cf.CFRelease(surf);
 
     if (seq != sc_desk_tex_seq) {
@@ -2912,26 +3011,25 @@ fn scStop() void {
             sc_desk_tex_seq = seq;
         }
     }
-    if (sc_desk_tex == null) return;
+    if (sc_desk_tex == null or sc_desk_tex_seq != seq) return false;
 
-    // Crop: the window's frame in screen points, normalized into the
-    // captured display. Texture rows are top-origin; AppKit frames are
-    // bottom-origin — same math the screenlens probe proved.
-    var crop = [4]f32{ 0, 0, 1, 1 };
-    if (desk_window_nsobj != null) {
-        const wf = send(NSRect, desk_window_nsobj, sel("frame"));
-        const screen = send(Id, cls("NSScreen"), sel("mainScreen"));
-        if (screen != null) {
-            const sf = send(NSRect, screen, sel("frame"));
-            const cx = (wf.origin.x - sf.origin.x) / sf.size.width;
-            const top = sf.size.height - (wf.origin.y - sf.origin.y) - wf.size.height;
-            const cy = top / sf.size.height;
-            const cw = wf.size.width / sf.size.width;
-            const ch = wf.size.height / sf.size.height;
-            crop = .{ @floatCast(cx), @floatCast(cy), @floatCast(cw), @floatCast(ch) };
-        }
-    }
+    const screen = send(Id, window, sel("screen")) orelse return false;
+    const crop = desktopCrop(send(NSRect, window, sel("frame")), send(NSRect, screen, sel("frame")));
+    // A nested pump may retire the stream before instFlush. Pin the
+    // borrowed texture through the enclosing frame's autorelease pool.
+    const texture = send(Id, send(Id, sc_desk_tex, sel("retain")), sel("autorelease"));
+    f.desktop = .{ .texture = texture, .crop = crop, .sequence = seq, .display = sc_display };
+    return true;
+}
 
+~pub tor desktop.sample { f: *Frame<frame> } -> bool
+~proc desktop.sample|zig { return sampleDesktop(f); }
+
+// Preserve the original lens. Distortion belongs to this consumer only.
+~pub tor draw.desktop { f: *Frame<frame>, x: f64, y: f64, w: f64, h: f64 }
+~proc draw.desktop|zig {
+    if (!sampleDesktop(f)) return;
+    const crop = f.desktop.?.crop;
     instPush(f, .{
         .rect = .{ @floatCast(x), @floatCast(y), @floatCast(w), @floatCast(h) },
         .color = .{ 1, 1, 1, 1 },
@@ -2979,6 +3077,7 @@ fn scStop() void {
     $mod.H.drain_paused = true;
     defer $mod.H.drain_paused = false;
     var i: i64 = 0;
+    var __prev_cb: $mod.Id = null;
     while (true) : (i += 1) {
         if (__cap) |cap| {
             if (i >= cap) break;
@@ -3060,6 +3159,22 @@ fn scStop() void {
         const drawable = $mod.send($mod.Id, win.layer, $mod.sel("nextDrawable"));
         if (drawable == null) break; // window closed or invisible
 
+        if (__prev_cb != null) {
+            // PathAtlas is immediate-mode: beginFrame resets the shelf and
+            // the next frame's slot() calls replaceRegion over the SAME
+            // texture. The previous frame's command buffer may still be
+            // sampling that texture (measured: 298/300 frames were not yet
+            // completed when we got here), and then old UVs sample newly
+            // written rasters -> stray rectangular blocks and missing pieces
+            // in a live window. The offscreen path never showed it because
+            // it waits on every frame. Wait for the GPU before touching the
+            // atlases again; doing it here (after nextDrawable) lets the
+            // event pump run while the previous frame executes.
+            $mod.send(void, __prev_cb, $mod.sel("waitUntilCompleted"));
+            $mod.send(void, __prev_cb, $mod.sel("release"));
+            __prev_cb = null;
+        }
+
         const desc = $mod.send($mod.Id, $mod.cls("MTLRenderPassDescriptor"), $mod.sel("renderPassDescriptor"));
         const atts = $mod.send($mod.Id, desc, $mod.sel("colorAttachments"));
         const att = $mod.send1($mod.Id, u64, atts, $mod.sel("objectAtIndexedSubscript:"), 0);
@@ -3076,7 +3191,7 @@ fn scStop() void {
         $mod.send1(void, $mod.Id, enc, $mod.sel("setRenderPipelineState:"), win.pso);
 
         win.flushed = 0;
-        var __f = $mod.Frame{ .encoder = enc, .cmd = buf, .target = tex, .scene_tex = &win.scene_tex, .captured = false, .device = win.device, .pso = win.pso, .pso_rect = win.pso_rect, .pso_inst = win.pso_inst, .pso_inst_add = win.pso_inst_add, .pso_tri = win.pso_tri, .vp_w = win.vp_w, .vp_h = win.vp_h, .insts = &win.insts, .flushed = &win.flushed, .clip_stack = undefined, .clip_depth = 0, .text = &win.text, .images = &win.images, .paths_img = &win.path_img, .time = @floatCast($mod.CACurrentMediaTime()) };
+        var __f = $mod.Frame{ .window = win.win, .encoder = enc, .cmd = buf, .target = tex, .scene_tex = &win.scene_tex, .captured = false, .device = win.device, .pso = win.pso, .pso_rect = win.pso_rect, .pso_inst = win.pso_inst, .pso_inst_add = win.pso_inst_add, .pso_tri = win.pso_tri, .vp_w = win.vp_w, .vp_h = win.vp_h, .insts = &win.insts, .flushed = &win.flushed, .clip_stack = undefined, .clip_depth = 0, .text = &win.text, .images = &win.images, .paths_img = &win.path_img, .time = @floatCast($mod.CACurrentMediaTime()) };
         win.text.beginFrame();
         win.images.beginFrame();
         win.path_img.beginFrame();
@@ -3100,6 +3215,8 @@ fn scStop() void {
             $mod.dumpDrawable(drawable, win);
         }
 
+        __prev_cb = $mod.send($mod.Id, buf, $mod.sel("retain"));
+
         // No pump sleep: nextDrawable's drawable-pool backpressure IS the
         // pacer. It blocks until the compositor frees a drawable, which is
         // vsync-locked pacing for free — measured 8.4ms/frame empty body
@@ -3119,7 +3236,7 @@ fn scStop() void {
 ~pub tor window.close { win: *Window<!opened|!active> }
 
 ~proc window.close|zig {
-    scStop();
+    if (sc_owner == win.win) scStop();
     const pool = objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
     // The live_window singleton must not outlive its token — a view IMP
@@ -3257,6 +3374,14 @@ pub const Surface = struct {
 
 ~proc offscreen.clear.color|zig {
     s.clear = .{ .red = r, .green = g, .blue = b, .alpha = 1.0 };
+}
+
+// Clear to transparent black every frame until offscreen.clear.color.
+// Normal source-over draws (including text) read back as premultiplied BGRA.
+~pub tor offscreen.clear.transparent { s: *Surface<ready> }
+
+~proc offscreen.clear.transparent|zig {
+    s.clear = .{ .red = 0.0, .green = 0.0, .blue = 0.0, .alpha = 0.0 };
 }
 
 // One headless frame — the `frames` per-frame block minus drawable, present,
